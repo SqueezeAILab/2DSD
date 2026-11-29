@@ -66,39 +66,44 @@ source .venv/bin/activate
 Greedy decode throughput (tokens/s) on one H100 at batch size 1. Speedup is the geometric mean over the seven
 benchmarks, relative to AR.
 
-| Method | GSM8K | MATH-500 | HumanEval+ | MBPP+ | AIME24/25 | GPQA-D | Olympiad | Speedup |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Ouro-1.4B-Thinking** | | | | | | | | |
-| AR | 127.0 | 120.0 | 125.1 | 121.7 | 99.2 | 110.3 | 108.0 | 1.00× |
-| 2DSD (DFlash) | **613.9** | **740.4** | **718.2** | **981.5** | **747.9** | **670.7** | **761.1** | **6.41×** |
-| **Ouro-2.6B-Thinking** | | | | | | | | |
-| AR | 64.3 | 60.6 | 63.6 | 62.7 | 49.7 | 52.6 | 53.5 | 1.00× |
-| 2DSD (DFlash) | **409.2** | **462.1** | **518.6** | **639.9** | **479.0** | **437.6** | **507.8** | **8.45×** |
-| **Nanbeige4.2-3B** | | | | | | | | |
-| AR | 158.1 | 156.3 | 159.5 | 159.7 | 146.8 | 148.6 | 145.4 | 1.00× |
-| 2DSD (DFlash) | **389.3** | **435.3** | **437.4** | **374.6** | **379.0** | **298.8** | **365.7** | **2.48×** |
-| **Dory1.0-4B** | | | | | | | | |
-| AR | 87.4 | 87.1 | 88.4 | 88.6 | 85.2 | 85.5 | 85.5 | 1.00× |
-| 2DSD (DFlash) | **439.8** | **431.2** | **505.4** | **393.2** | **345.1** | **314.6** | **333.6** | **4.49×** |
-| **Inkling-2-Mini (variable-loop, R = 3)** | | | | | | | | |
-| AR (official engine) | 93.1 | 92.8 | 93.0 | 93.0 | 91.8 | 91.8 | 91.5 | 1.00× |
-| AR + MTP (official engine) | 225.1 | 243.7 | 298.5 | 284.5 | 257.9 | 240.2 | 250.4 | 2.77× |
-| AR | 121.3 | 120.2 | 120.0 | 121.2 | 117.1 | 116.9 | 116.4 | 1.29× |
-| 2DSD (DFlash) | 255.8 | 304.5 | 331.4 | 292.2 | 280.1 | 226.4 | 265.6 | 3.00× |
-| 2DSD (DSpark) | 306.0 | 356.0 | 387.7 | 339.5 | 328.5 | 276.2 | 308.2 | 3.54× |
-| 2DSD (DFlash-2) | **318.5** | **377.7** | **407.9** | **355.1** | **344.8** | **286.6** | **322.5** | **3.71×** |
-| **Inkling-2-Mini (variable-loop, R = 4)** | | | | | | | | |
-| AR (official engine) | 73.6 | 73.3 | 73.4 | 73.4 | 72.6 | 72.6 | 72.4 | 1.00× |
-| AR | 96.2 | 95.4 | 95.3 | 96.3 | 93.0 | 93.1 | 92.7 | 1.29× |
-| 2DSD (DFlash) | 222.5 | 277.7 | 284.7 | 260.1 | 258.5 | 209.6 | 244.0 | 3.42× |
-| 2DSD (DSpark) | 280.9 | 338.9 | 350.9 | 315.5 | 313.6 | 264.5 | 296.8 | 4.21× |
-| 2DSD (DFlash-2) | **288.6** | **356.3** | **364.2** | **327.5** | **329.8** | **273.8** | **311.0** | **4.38×** |
-| **Inkling-2-Mini (variable-loop, R = 5)** | | | | | | | | |
-| AR (official engine) | 60.7 | 60.5 | 60.5 | 60.6 | 60.0 | 59.9 | 59.7 | 1.00× |
-| AR | 79.8 | 79.1 | 79.0 | 79.7 | 77.1 | 77.0 | 77.0 | 1.30× |
-| 2DSD (DFlash) | 181.2 | 221.8 | 210.5 | 202.1 | 215.6 | 163.2 | 195.4 | 3.28× |
-| 2DSD (DSpark) | 228.3 | 270.5 | 255.0 | 256.2 | 259.6 | 206.3 | 236.2 | 4.04× |
-| 2DSD (DFlash-2) | **234.0** | **283.0** | **263.4** | **267.1** | **271.9** | **213.0** | **246.4** | **4.20×** |
+<table>
+<thead>
+<tr><th align="left">Method</th><th align="center">GSM8K</th><th align="center">MATH-500</th><th align="center">HumanEval+</th><th align="center">MBPP+</th><th align="center">AIME24/25</th><th align="center">GPQA-D</th><th align="center">Olympiad</th><th align="center">Speedup</th></tr>
+</thead>
+<tbody>
+<tr><td colspan="9" align="center"><b>Ouro-1.4B-Thinking</b></td></tr>
+<tr><td nowrap>AR</td><td align="center">127.0</td><td align="center">120.0</td><td align="center">125.1</td><td align="center">121.7</td><td align="center">99.2</td><td align="center">110.3</td><td align="center">108.0</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center"><b>613.9</b></td><td align="center"><b>740.4</b></td><td align="center"><b>718.2</b></td><td align="center"><b>981.5</b></td><td align="center"><b>747.9</b></td><td align="center"><b>670.7</b></td><td align="center"><b>761.1</b></td><td align="center"><b>6.41×</b></td></tr>
+<tr><td colspan="9" align="center"><b>Ouro-2.6B-Thinking</b></td></tr>
+<tr><td nowrap>AR</td><td align="center">64.3</td><td align="center">60.6</td><td align="center">63.6</td><td align="center">62.7</td><td align="center">49.7</td><td align="center">52.6</td><td align="center">53.5</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center"><b>409.2</b></td><td align="center"><b>462.1</b></td><td align="center"><b>518.6</b></td><td align="center"><b>639.9</b></td><td align="center"><b>479.0</b></td><td align="center"><b>437.6</b></td><td align="center"><b>507.8</b></td><td align="center"><b>8.45×</b></td></tr>
+<tr><td colspan="9" align="center"><b>Nanbeige4.2-3B</b></td></tr>
+<tr><td nowrap>AR</td><td align="center">158.1</td><td align="center">156.3</td><td align="center">159.5</td><td align="center">159.7</td><td align="center">146.8</td><td align="center">148.6</td><td align="center">145.4</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center"><b>389.3</b></td><td align="center"><b>435.3</b></td><td align="center"><b>437.4</b></td><td align="center"><b>374.6</b></td><td align="center"><b>379.0</b></td><td align="center"><b>298.8</b></td><td align="center"><b>365.7</b></td><td align="center"><b>2.48×</b></td></tr>
+<tr><td colspan="9" align="center"><b>Dory1.0-4B</b></td></tr>
+<tr><td nowrap>AR</td><td align="center">87.4</td><td align="center">87.1</td><td align="center">88.4</td><td align="center">88.6</td><td align="center">85.2</td><td align="center">85.5</td><td align="center">85.5</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center"><b>439.8</b></td><td align="center"><b>431.2</b></td><td align="center"><b>505.4</b></td><td align="center"><b>393.2</b></td><td align="center"><b>345.1</b></td><td align="center"><b>314.6</b></td><td align="center"><b>333.6</b></td><td align="center"><b>4.49×</b></td></tr>
+<tr><td colspan="9" align="center"><b>Inkling-2-Mini (variable-loop, R = 3)</b></td></tr>
+<tr><td nowrap>AR&nbsp;(official&nbsp;engine)</td><td align="center">93.1</td><td align="center">92.8</td><td align="center">93.0</td><td align="center">93.0</td><td align="center">91.8</td><td align="center">91.8</td><td align="center">91.5</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>AR&nbsp;+&nbsp;MTP&nbsp;(official&nbsp;engine)</td><td align="center">225.1</td><td align="center">243.7</td><td align="center">298.5</td><td align="center">284.5</td><td align="center">257.9</td><td align="center">240.2</td><td align="center">250.4</td><td align="center">2.77×</td></tr>
+<tr><td nowrap>AR</td><td align="center">121.3</td><td align="center">120.2</td><td align="center">120.0</td><td align="center">121.2</td><td align="center">117.1</td><td align="center">116.9</td><td align="center">116.4</td><td align="center">1.29×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">255.8</td><td align="center">304.5</td><td align="center">331.4</td><td align="center">292.2</td><td align="center">280.1</td><td align="center">226.4</td><td align="center">265.6</td><td align="center">3.00×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">306.0</td><td align="center">356.0</td><td align="center">387.7</td><td align="center">339.5</td><td align="center">328.5</td><td align="center">276.2</td><td align="center">308.2</td><td align="center">3.54×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>318.5</b></td><td align="center"><b>377.7</b></td><td align="center"><b>407.9</b></td><td align="center"><b>355.1</b></td><td align="center"><b>344.8</b></td><td align="center"><b>286.6</b></td><td align="center"><b>322.5</b></td><td align="center"><b>3.71×</b></td></tr>
+<tr><td colspan="9" align="center"><b>Inkling-2-Mini (variable-loop, R = 4)</b></td></tr>
+<tr><td nowrap>AR&nbsp;(official&nbsp;engine)</td><td align="center">73.6</td><td align="center">73.3</td><td align="center">73.4</td><td align="center">73.4</td><td align="center">72.6</td><td align="center">72.6</td><td align="center">72.4</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>AR</td><td align="center">96.2</td><td align="center">95.4</td><td align="center">95.3</td><td align="center">96.3</td><td align="center">93.0</td><td align="center">93.1</td><td align="center">92.7</td><td align="center">1.29×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">222.5</td><td align="center">277.7</td><td align="center">284.7</td><td align="center">260.1</td><td align="center">258.5</td><td align="center">209.6</td><td align="center">244.0</td><td align="center">3.42×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">280.9</td><td align="center">338.9</td><td align="center">350.9</td><td align="center">315.5</td><td align="center">313.6</td><td align="center">264.5</td><td align="center">296.8</td><td align="center">4.21×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>288.6</b></td><td align="center"><b>356.3</b></td><td align="center"><b>364.2</b></td><td align="center"><b>327.5</b></td><td align="center"><b>329.8</b></td><td align="center"><b>273.8</b></td><td align="center"><b>311.0</b></td><td align="center"><b>4.38×</b></td></tr>
+<tr><td colspan="9" align="center"><b>Inkling-2-Mini (variable-loop, R = 5)</b></td></tr>
+<tr><td nowrap>AR&nbsp;(official&nbsp;engine)</td><td align="center">60.7</td><td align="center">60.5</td><td align="center">60.5</td><td align="center">60.6</td><td align="center">60.0</td><td align="center">59.9</td><td align="center">59.7</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>AR</td><td align="center">79.8</td><td align="center">79.1</td><td align="center">79.0</td><td align="center">79.7</td><td align="center">77.1</td><td align="center">77.0</td><td align="center">77.0</td><td align="center">1.30×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">181.2</td><td align="center">221.8</td><td align="center">210.5</td><td align="center">202.1</td><td align="center">215.6</td><td align="center">163.2</td><td align="center">195.4</td><td align="center">3.28×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">228.3</td><td align="center">270.5</td><td align="center">255.0</td><td align="center">256.2</td><td align="center">259.6</td><td align="center">206.3</td><td align="center">236.2</td><td align="center">4.04×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>234.0</b></td><td align="center"><b>283.0</b></td><td align="center"><b>263.4</b></td><td align="center"><b>267.1</b></td><td align="center"><b>271.9</b></td><td align="center"><b>213.0</b></td><td align="center"><b>246.4</b></td><td align="center"><b>4.20×</b></td></tr>
+</tbody>
+</table>
 
 2DSD runs each model's default configuration. Inkling speedups are over the official engine, the vLLM image
 released for Inkling 2, on the same GPU; its MTP head is available at R = 3 only.
