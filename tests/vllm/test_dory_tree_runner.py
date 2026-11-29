@@ -487,3 +487,33 @@ def test_node_interface_guards(fixture):
         target.commit([1])
     with pytest.raises(ValueError, match="rejected sibling survived"):
         target.commit([0, 1])
+
+
+def test_paged_prefill_shares_request_local_sequence_bounds(fixture):
+    """Each prompt owns one immutable FA prefix descriptor across every layer and loop."""
+    import weakref
+
+    if KIND != "static":
+        pytest.skip("Paged prompt attention is provided by the static runner.")
+    weights, _ = fixture
+    target = runner(weights)
+    target.attention = "paged"
+    target.fa_version = 3
+    bounds = []
+
+    def record_bounds(*, q, cu_seqlens_q, cu_seqlens_k, **_):
+        assert cu_seqlens_q is cu_seqlens_k
+        bounds.append(cu_seqlens_q)
+        return q
+
+    target._flash_attention = record_bounds
+    for tokens in (PROMPT, TOKENS, PROMPT):
+        target.reset()
+        target.prefill(torch.tensor(tokens))
+        assert len(bounds) > 4
+        assert all(value is bounds[0] for value in bounds)
+        assert bounds[0].dtype == torch.int32
+        assert bounds[0].tolist() == [0, len(tokens)]
+        descriptor = weakref.ref(bounds[0])
+        bounds.clear()
+        assert descriptor() is None

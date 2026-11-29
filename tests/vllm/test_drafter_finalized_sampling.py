@@ -12,6 +12,7 @@ import itertools
 import unittest
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from helpers import FakeTreeRunner, FusedReadoutRunner, NodeStateRunner, cuda_test
@@ -306,11 +307,20 @@ class FinalizedSamplingTests(unittest.TestCase):
                     if stage == "stage2b":
                         self.assertGreater(totals["promotions"] + totals["forks"], 0)
 
+    def test_top_p_at_rounded_cumulative_mass_uses_the_canonical_support(self):
+        runner = MarkovRunner(mixed_chain())
+        logits = torch.tensor([[4., 3., 2., 1.]])
+        top_p = float(torch.softmax(logits[0], -1)[0])
+        executor = FinalizedTreeExecutor(runner, None, 1, "stage1", d1=1, temperature=1.,
+                                         top_p=top_p, proposal_top_p=top_p, nucleus_width=3)
+        depths = [1]
+        expected = executor._sorted_distributions(logits, depths)
+        self.assertTrue(torch.equal(executor._readout_distributions(logits, depths), expected))
+        self.assertEqual(executor.nucleus_sorts, 1)
+
     def test_a_nucleus_read_from_the_most_probable_tokens_is_the_sorted_one(self):
-        """nucleus_width reads the top-p cut of a target row from its most probable tokens. On rows whose
-        two most probable tokens hold top_p the distribution is the sort's (same support, same values up
-        to rounding), shallow rows keep every token, and a call with a row that needs a third token falls
-        back to the sort, bit for bit. Commits then follow the cut loop-R chain as with the sort."""
+        """Only proposal-only calls can take the bounded cutoff. Every call containing a
+        final-depth row returns the same FP32 probabilities as the canonical vocabulary sort."""
         runner = MarkovRunner(mixed_chain())
         generator = torch.Generator().manual_seed(0)
         peaked = torch.randn(6, V, generator=generator)
@@ -326,6 +336,8 @@ class FinalizedSamplingTests(unittest.TestCase):
                         want, got = sort._readout_distributions(logits.clone(), depths), \
                             top._readout_distributions(logits.clone(), depths)
                         cut = [d == 4 or proposal is None for d in depths]
+                        if runner.R in depths:
+                            self.assertTrue(torch.equal(want, got))
                         if fast:
                             self.assertTrue(torch.equal(want > 0, got > 0))
                             self.assertTrue(torch.allclose(want, got, atol=1e-6))
@@ -336,7 +348,7 @@ class FinalizedSamplingTests(unittest.TestCase):
         chain = mixed_chain()
         law = nucleus_law(chain.final, 0.6, 0.8)
         self.assertEqual(sorted(set((law > 0).sum(-1).tolist())), [1, 2, 3])
-        # Three tokens hold every row's cut; with two, plain decoding (a row per call) takes both paths.
+        # Pure final decoding and untruncated proposals never need a shortlist.
         for stage, k, d1, width, proposal in (("stage1", 4, 1, 3, 1.0), ("stage2b", 4, 1, 3, 1.0), ("stage1", 4, 4, 3, 1.0),
                                               ("stage1", 1, 4, 2, 1.0), ("stage2b", 4, 1, 3, None)):
             with self.subTest(stage=stage, k=k, d1=d1, width=width, proposal=proposal):
@@ -345,8 +357,8 @@ class FinalizedSamplingTests(unittest.TestCase):
                 def patch(executor):
                     original = executor._nucleus
 
-                    def counted(probs, rows):
-                        done = original(probs, rows)
+                    def counted(probs):
+                        done = original(probs)
                         paths[done] += 1
                         return done
 
@@ -357,9 +369,38 @@ class FinalizedSamplingTests(unittest.TestCase):
                 # A request reports its calls with a cut and those that went to the sort.
                 self.assertEqual((totals["nucleus_calls"], totals["nucleus_sorts"]), (sum(paths.values()), paths[False]))
                 self.assert_lossless_against(chain, outputs, law)
-                self.assertGreater(paths[True], 0)
-                if proposal == 1.0:  # a cut proposal row of loop 1 or 2 can need a fourth token
-                    self.assertEqual(paths[False] > 0, width == 2)
+                if proposal == 1.0 or d1 == runner.R:
+                    self.assertFalse(paths)
+                else:
+                    self.assertGreater(paths[True], 0)
+
+    def test_equal_logits_across_a_top_p_boundary_use_the_canonical_support(self):
+        runner = MarkovRunner(mixed_chain())
+        for width, ties in ((5, 8), (7, 8), (32, 8), (256, 128)):
+            top = FinalizedTreeExecutor(runner, None, 1, "stage1", d1=1, temperature=.6,
+                                        top_p=.8, proposal_top_p=.8, nucleus_width=width)
+            logits = torch.full((2, 1024), -30.)
+            logits[:, :ties] = 2.
+            expected = top._sorted_distributions(logits, [1, 2])
+            actual = top._readout_distributions(logits, [1, 2])
+            with self.subTest(width=width, ties=ties):
+                self.assertEqual(top.nucleus_sorts, 1)
+                self.assertTrue(torch.equal(actual, expected))
+
+    @cuda_test
+    def test_cuda_final_readout_keeps_the_canonical_mask_and_weights(self):
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+
+        runner = MarkovRunner(mixed_chain())
+        executor = FinalizedTreeExecutor(runner, None, 1, "stage1", d1=1, temperature=.6)
+        logits = torch.randn((3, 8193), generator=torch.Generator().manual_seed(13)).cuda()
+        logits[1].round_()
+        logits[2, :8000] = -float("inf")
+        for p in (.000001, .5, .95, 1 - 2**-53):
+            scaled = logits.float() / executor.temperature
+            cutoff = torch.full((len(scaled),), p, device=logits.device)
+            expected = apply_top_k_top_p_pytorch(scaled, None, cutoff).softmax(-1)
+            self.assertTrue(torch.equal(expected, executor._distribution(logits, p)))
 
     def test_top_p_requires_sampling(self):
         chain = mixed_chain()
@@ -687,6 +728,125 @@ class TwoLoopSamplingTests(unittest.TestCase):
                 self.assertGreater(min(pvalues(chain, outputs)), 1e-3)
                 self.assertGreater(totals["bonus_tokens"], 0)
                 self.assertEqual(totals["frozen_commits"] > 0, k > 1)
+
+
+class InklingSharedTargetNucleusTests(unittest.TestCase):
+    @staticmethod
+    def rows(device):
+        # A boundary tie spans token IDs on either side of a 256-element shortlist.
+        tied = torch.full((768,), -40., device=device)
+        tied[1:521:2] = 0.
+        peaked = torch.full_like(tied, -30.)
+        peaked[[3, 17, 611]] = torch.tensor([3., 2., 1.], device=device)
+        return torch.stack([peaked, tied, torch.zeros_like(tied)])
+
+    @staticmethod
+    def oracle(logits, p):
+        # Stable descending order visits equal logits by increasing vocabulary ID.
+        # These examples put the cutoff away from an exactly rounded cumulative mass.
+        scaled = logits.double() / .6
+        if p < 1:
+            order = scaled.argsort(descending=True, stable=True)
+            mass = scaled.softmax(-1)[order].cumsum(-1)
+            first = int((mass < p).sum())
+            scaled[order[first + 1:]] = -float("inf")
+        return scaled.softmax(-1).float()
+
+    def check_rows(self, device):
+        rows = self.rows(device)
+        runner = FakeTreeRunner(loops=3)
+        for p, q in ((.981, .981), (.995, .653), (1., .981), (.981, 1.)):
+            ex = FinalizedTreeExecutor(runner, k=1, stage="stage1", d1=3, temperature=.6,
+                                       top_p=p, proposal_top_p=q, nucleus_width=256,
+                                       shared_target_nucleus=True)
+            for cutoff in (p, q):
+                alone = [ex._distribution(row[None], cutoff)[0] for row in rows]
+                for indices in ([0, 0], [0, 1, 2, 1], [2, 1, 0, 1]):
+                    with self.subTest(device=device, cutoff=cutoff, indices=indices):
+                        got = ex._distribution(rows[indices], cutoff)
+                        for i, key in enumerate(indices):
+                            expected = self.oracle(rows[key], cutoff)
+                            self.assertTrue(torch.equal(got[i] > 0, expected > 0))
+                            torch.testing.assert_close(got[i], expected, rtol=1e-6, atol=1e-8)
+                            self.assertTrue(torch.equal(got[i], alone[key]))
+                        if cutoff == 1:
+                            self.assertTrue(torch.equal(got, (rows[indices].float() / .6).softmax(-1)))
+            for depths in ([1, 2, 1], [3, 1, 3], [3, 3, 3]):
+                got = ex._readout_distributions(rows, depths)
+                for i, depth in enumerate(depths):
+                    cutoff = p if depth == 3 else q
+                    self.assertTrue(torch.equal(got[i], ex._distribution(rows[i:i+1], cutoff)[0]))
+
+        # Half of a uniform 512-token law is an exact FP32 boundary at width 256.
+        uniform = torch.zeros((1, 512), device=device)
+        expected = torch.zeros_like(uniform)
+        expected[:, :256] = 1 / 256
+        self.assertTrue(torch.equal(ex._distribution(uniform, .5), expected))
+
+    def test_cpu_row_local_support_weights_and_proposal_cutoff(self):
+        self.check_rows("cpu")
+
+    @cuda_test
+    def test_cuda_row_local_support_weights_and_proposal_cutoff(self):
+        self.check_rows("cuda")
+
+    def test_unflagged_executor_preserves_default_target_and_first_draw_law(self):
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+
+        runner = FakeTreeRunner(loops=3)
+        logits = self.rows("cpu")
+        ex = FinalizedTreeExecutor(runner, k=1, stage="stage1", d1=3, temperature=.6,
+                                   top_p=.981, proposal_top_p=.981, nucleus_width=256)
+        cutoff = torch.full((len(logits),), .981)
+        expected = apply_top_k_top_p_pytorch(logits.float() / .6, None, cutoff).softmax(-1)
+        self.assertTrue(torch.equal(ex._distribution(logits, .981), expected))
+        self.assertTrue(torch.equal(ex._readout_distributions(logits, [3, 1, 3]), expected))
+
+    def test_native_k1_first_draw_and_k8_verifier_use_shared_law(self):
+        from vllm.v1.spec_decode import inkling2_2d
+
+        row = self.rows("cpu")[1]
+        p = .981
+        law = self.oracle(row, p)
+        self.assertEqual(int((law > 0).sum()), 256)
+        model = SimpleNamespace(config=SimpleNamespace(num_passes=3, is_varloop=True), precision=SimpleNamespace(name="served"),
+                                checkpoint=SimpleNamespace(expert_mode="dense"))
+        worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: SimpleNamespace(native=model)))
+        request = dict(prompt_ids=[0, 1], max_new=10, seed=23)
+        draw = FinalizedTreeExecutor._draw
+        verify = FinalizedTreeExecutor._verify_sampled
+        for k, stage, d1 in ((1, "stage1", 3), (8, "stage2b", 1)):
+            runner = FakeTreeRunner(causal=False, loops=3)
+            runner.feature_layers = []
+            runner.logits = lambda h: row.expand(h.shape[0], -1)
+            draft = MarkovDraft(SimpleNamespace(draft=torch.zeros(row.numel(), dtype=torch.long))) if k > 1 else None
+            first_draw, reviewed = [], []
+
+            def record_draw(executor, weights):
+                if not first_draw:
+                    first_draw.append(weights[0].clone())
+                return draw(executor, weights)
+
+            def record_verifier(executor):
+                if executor.cursor.depth == runner.R:
+                    reviewed.append(executor.cursor.dists[runner.R].clone())
+                return verify(executor)
+
+            with self.subTest(k=k), patch.object(inkling2_2d, "_build_runtime", return_value=(runner, draft, {})), \
+                    patch.object(FinalizedTreeExecutor, "_draw", record_draw), \
+                    patch.object(FinalizedTreeExecutor, "_verify_sampled", record_verifier):
+                result, = inkling2_2d.run_inkling2_finalized(
+                    worker, [request], drafter_export="fixture" if k > 1 else None,
+                    k=k, stage=stage, d1=d1, temperature=.6, top_p=p, proposal_top_p=p,
+                )
+                self.assertTrue(reviewed, "must reach the final-depth recursive verifier")
+                for weights in [*first_draw, *reviewed]:
+                    self.assertTrue(torch.equal(weights > 0, law > 0))
+                    torch.testing.assert_close(weights, law, rtol=1e-6, atol=1e-8)
+                generator = torch.Generator().manual_seed(request["seed"])
+                noise = torch.empty_like(law).exponential_(generator=generator)
+                self.assertEqual(result["output_ids"][0], int((law / noise).argmax()))
+                self.assertEqual(len(result["output_ids"]), request["max_new"])
 
 
 class ProbabilityReadback(unittest.TestCase):

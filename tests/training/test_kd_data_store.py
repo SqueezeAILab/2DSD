@@ -1,4 +1,4 @@
-"""The token-array KD data layout described in training/README.md (CPU, synthetic arrays)."""
+"""The token-array KD data layout described in training/kd/data.py (CPU, synthetic arrays)."""
 import json
 import tempfile
 import unittest

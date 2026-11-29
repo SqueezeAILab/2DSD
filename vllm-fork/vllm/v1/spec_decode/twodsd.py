@@ -30,7 +30,9 @@ Nanbeige run CUDA graphs without torch.compile (the settings of the paper's
 measurements).
 ``stage``, ``block_size``, ``d1`` and ``d2`` select the ablation variants
 (Stage 1: early only; Stage 2a: plus deeper promotion; Stage 2b: plus deeper forking).
-With ``block_size=1`` no drafter runs (depth-axis speculation only).
+With ``block_size=1`` no drafter runs (depth-axis speculation only). A run that
+names no ``block_size`` takes the preset's block, or the drafter's own when the
+export drafts a shorter one.
 
 Inkling 2 (``model_type`` ``inkling2_loop``, R = 3 passes) runs without a vLLM
 engine: the fork has no engine model class for it, so ``TwoDSD`` loads the
@@ -52,8 +54,12 @@ other ``model_type`` raises ``ValueError``.
 from __future__ import annotations
 
 import json
+import math
+import operator
 import os
+from contextlib import nullcontext
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 from typing import Any
 
@@ -101,14 +107,18 @@ def check_model_type(model_type: str | None) -> None:
         )
 
 
-def _config(model: str, revision: str | None = None) -> dict[str, Any]:
+def _config_path(model: str, revision: str | None = None) -> Path:
     """config.json of a local checkpoint or a Hugging Face repository."""
     path = Path(model) / "config.json"
     if not path.is_file():
         from huggingface_hub import hf_hub_download
 
         path = Path(hf_hub_download(model, "config.json", revision=revision))
-    return json.loads(path.read_text())
+    return path
+
+
+def _config(model: str, revision: str | None = None) -> dict[str, Any]:
+    return json.loads(_config_path(model, revision).read_text())
 
 
 def model_type(model: str, revision: str | None = None) -> str | None:
@@ -158,18 +168,25 @@ def inkling2_kv_window(kv_policy: dict[str, Any] | str | None) -> None:
     raise ValueError("Inkling2 runs with per-loop KV only: its KV policy is 'native'")
 
 
+def drafter_block_limit(drafter_dir) -> int:
+    """Longest block a drafter export drafts: its ``block_size`` positions, the
+    given token included (one more when a DSpark drafter's anchor slot
+    predicts)."""
+    config = json.loads((Path(drafter_dir) / "config.json").read_text())
+    dspark = config.get("loopedtf_drafter", {}).get("dspark") or {}
+    size = config.get("block_size", config.get("dflash_config", {}).get("block_size", 16))
+    if "loopedtf_drafter" not in config and config.get("architectures") == ["Qwen3DSparkModel"]:
+        return size + bool(config.get("sample_from_anchor", True))
+    return size + bool(dspark.get("sample_from_anchor"))
+
+
 def check_block_size(drafter_dir, k: int) -> None:
     """Refuse a block that a drafter export cannot draft, before weights load.
 
-    An export drafts blocks of up to ``block_size`` positions, the given token
-    included (one more when a DSpark drafter's anchor slot predicts).
-
     Raises:
-        ValueError: If ``k`` exceeds that.
+        ValueError: If ``k`` exceeds ``drafter_block_limit``.
     """
-    config = json.loads((Path(drafter_dir) / "config.json").read_text())
-    dspark = config.get("loopedtf_drafter", {}).get("dspark") or {}
-    limit = config.get("block_size", 16) + bool(dspark.get("sample_from_anchor"))
+    limit = drafter_block_limit(drafter_dir)
     if k > limit:
         raise ValueError(
             f"block_size {k} exceeds the drafter's {limit} (the given token and "
@@ -236,8 +253,8 @@ def inkling2_slow_path(engine_kwargs: dict[str, Any]) -> str | None:
     The measured path is the static runner on tensor cores with packed experts
     on Humming's expert GEMM. Asking for dense experts, another runner or the
     reference arithmetic is a choice; a GPU run that falls off the path because
-    no recent Humming can be imported is told so. On an H100 dense experts run
-    at about half the speed and name other tokens at near-ties.
+    no recent Humming can be imported is told so. Dense and packed expert GEMMs
+    use different arithmetic and can name different tokens at near-ties.
     """
     runtime = inkling2_runtime(engine_kwargs)
     device = str(engine_kwargs.get("device", "cuda"))
@@ -254,10 +271,11 @@ def inkling2_slow_path(engine_kwargs: dict[str, Any]) -> str | None:
         "Inkling2 runs without Humming's packed expert GEMM (humming-kernels >= "
         "0.1.20 on the import path): "
         + (
-            "dense experts take 49 GiB instead of 18 GiB and about twice the time."
+            "dense routed experts use 45.6 GiB in BF16 and can change greedy tokens."
             if backend == "fused"
             else "packed experts run one by one and the runner has no CUDA graphs."
         )
+        + " To use the measured packed backend, launch with scripts/inkling-python."
     )
 
 
@@ -286,8 +304,7 @@ def check_inkling2_drafter_target(drafter_dir, model_dir) -> None:
     if not same:
         raise ValueError(
             f"The drafter {drafter_dir} was trained against {meta.get('target_checkpoint') or meta.get('target')}, "
-            f"not against the checkpoint {model_dir}. Pass drafter_of_other_target=True "
-            "(scripts/benchmark.py --drafter-of-other-target) to run it anyway"
+            f"not against the checkpoint {model_dir}"
         )
 
 
@@ -301,12 +318,22 @@ class Inkling2Worker:
             text_config={"loop_config": {"num_passes": loops or native.config.num_passes}},
         )
         model = SimpleNamespace(config=config, native=native)
+        self._inkling2_runtime = {}
+        self._generation_lock = Lock()  # The retained KV and graph inputs serve one request at a time.
         self.model_runner = SimpleNamespace(get_model=lambda: model)
 
     def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
         if method != "run_2dsd":
             raise ValueError(f"Inkling2 worker has no method {method!r}")
-        return [TwoDSDWorkerExtension.run_2dsd(self, *args, **(kwargs or {}))]
+        with self._generation_lock:
+            try:
+                return [TwoDSDWorkerExtension.run_2dsd(self, *args, **(kwargs or {}))]
+            except BaseException:
+                self._inkling2_runtime.clear()
+                raise
+            finally:
+                if not (kwargs or {}).get("keep_runtime", False):
+                    self._inkling2_runtime.clear()
 
 
 def inkling2_schedule(config, options: dict[str, Any]) -> dict[str, Any]:
@@ -343,12 +370,14 @@ class TwoDSDWorkerExtension:
         warmup_max_new: int = 64,
         journal_path: str | None = None,
         keep_per_call: bool = False,
+        keep_runtime: bool = False,
     ):
         """Generate ``requests`` in order after ``warmup_requests`` short warmups.
 
         Each request has ``prompt_ids``, ``max_new``, ``eos_token_ids``, an
         optional ``seed`` and an optional ``metadata`` dict copied into its
-        result. Warmups repeat the first prompt with at most ``warmup_max_new``
+        result. Worker result fields take precedence over metadata. Warmups
+        repeat the first prompt with at most ``warmup_max_new``
         tokens and are not returned. Every result also records ``max_new`` and
         ``stopped_by_eos``. With ``journal_path``, each result is appended there
         as one JSON line as soon as it finishes and only the count is returned.
@@ -370,41 +399,50 @@ class TwoDSDWorkerExtension:
             from vllm.v1.spec_decode.looped_2d_finalized import run_ouro_finalized as run
         if not requests:
             return []
+        if warmup_requests < 0:
+            raise ValueError("warmup_requests must be nonnegative")
         executed = [{k: v for k, v in r.items() if k != "metadata"} for r in requests]
-        warm = {**executed[0], "max_new": min(warmup_max_new, executed[0]["max_new"])}
-        schedule = [dict(warm) for _ in range(warmup_requests)] + executed
-        results, emitted = [], 0
-        journal = open(journal_path, "a") if journal_path else None  # noqa: SIM115
+        runtime = nullcontext()
+        if config.model_type != INKLING2 and (keep_runtime or hasattr(self, "_twodsd_runtime")):
+            from vllm.v1.spec_decode.looped_worker_resources import WorkerRuntime
 
-        def completed(result):
-            nonlocal emitted
-            emitted += 1
-            if emitted <= warmup_requests:
-                return
-            request = requests[emitted - warmup_requests - 1]
-            output = result["output_ids"]
-            result["max_new"] = request["max_new"]
-            result["stopped_by_eos"] = bool(output) and output[-1] in set(
-                request.get("eos_token_ids", [])
-            )
-            result.update(request.get("metadata", {}))
-            if not keep_per_call:
-                result.get("stats", {}).pop("per_call", None)
-            if journal is None:
-                results.append(result)
-            else:
-                journal.write(json.dumps(result) + "\n")
-                journal.flush()
-                os.fsync(journal.fileno())
+            cache = vars(self).setdefault("_twodsd_runtime", WorkerRuntime())
+            runtime = cache.for_call(self.model_runner.get_model(), options, keep_runtime)
 
-        try:
-            run(self, schedule, **options, warmup=0, result_callback=completed)
-        finally:
-            if journal is not None:
-                journal.close()
-        if emitted != len(schedule):
-            raise RuntimeError("2DSD did not complete every request")
-        return results if journal is None else {"requests": len(requests)}
+        with runtime as resources, (open(journal_path, "a") if journal_path else nullcontext()) as journal:
+            count = warmup_requests
+            warm = {**executed[0], "max_new": min(warmup_max_new, executed[0]["max_new"])}
+            schedule = [dict(warm) for _ in range(count)] + executed
+            results, emitted = [], 0
+
+            def completed(result):
+                nonlocal emitted
+                emitted += 1
+                if emitted <= count:
+                    return
+                request = requests[emitted - count - 1]
+                output = result["output_ids"]
+                result["max_new"] = request["max_new"]
+                result["stopped_by_eos"] = bool(output) and output[-1] in set(
+                    request.get("eos_token_ids", [])
+                )
+                if not keep_per_call:
+                    result.get("stats", {}).pop("per_call", None)
+                for key, value in request.get("metadata", {}).items():
+                    result.setdefault(key, value)
+                if journal is None:
+                    results.append(result)
+                else:
+                    journal.write(json.dumps(result) + "\n")
+                    journal.flush()
+                    os.fsync(journal.fileno())
+
+            if resources is not None:
+                options = {**options, "resources": resources}
+            run(self, schedule, **options, warmup=0, result_callback=completed, keep_per_call=keep_per_call)
+            if emitted != len(schedule):
+                raise RuntimeError("2DSD did not complete every request")
+            return results if journal is None else {"requests": len(requests)}
 
 
 def preset(model_type: str, method: str = "2dsd") -> dict[str, Any]:
@@ -507,12 +545,7 @@ class TwoDSD:
             takes ``device``, ``precision``, ``dtype``, ``plain``, ``loops``, the
             runtime of ``inkling2_runtime`` (``runner``: ``"static"``,
             ``"batched"`` or ``"reference"``; ``tensor_cores``; ``experts``;
-            ``drafter_cuda_graph``), ``draft_confidence`` (a DSpark drafter's
-            static confidence threshold; off by default), ``frozen_suffix``
-            (false: greedy Stage 1 drops the suffix its review rejects),
-            ``draft_vocab`` (JSON file with the token ``ids`` a DSpark drafter
-            may draft) and ``drafter_of_other_target`` (true: run a drafter
-            that was trained against another checkpoint).
+            ``drafter_cuda_graph``).
     """
 
     def __init__(
@@ -533,7 +566,9 @@ class TwoDSD:
         seed: int = 0,
         **engine_kwargs,
     ) -> None:
-        if model_type(model, revision) == INKLING2:
+        config_path = _config_path(model, revision)
+        family = json.loads(config_path.read_text()).get("model_type")
+        if family == INKLING2:
             self._init_inkling2(
                 model,
                 drafter,
@@ -546,17 +581,20 @@ class TwoDSD:
                 kv_policy,
                 revision,
                 engine_kwargs,
+                config_path,
             )
             return
         # The block must fit the drafter: checked here, before the engine loads the target.
-        early_k = block_size if block_size is not None else preset(model_type(model, revision))["k"]
+        early_k = block_size if block_size is not None else preset(family)["k"]
         if early_k > 1 and drafter is not None:
             if not Path(drafter).is_dir():
                 from huggingface_hub import snapshot_download
 
                 repo_id, _, drafter_revision = drafter.partition("@")
                 drafter = snapshot_download(repo_id, revision=drafter_revision or None)
-            check_block_size(drafter, early_k)
+            if block_size is None:
+                block_size = min(early_k, drafter_block_limit(drafter))
+            check_block_size(drafter, block_size)
         # The executor runs on the V1 worker; keep vLLM's PyTorch sampler.
         os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
         os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
@@ -572,6 +610,7 @@ class TwoDSD:
             max_num_seqs=1,
             max_model_len=engine_len,
             kv_cache_memory_bytes=ENGINE_KV_BYTES,
+            fit_kv_cache_to_single_request="kv_cache_memory_bytes" not in engine_kwargs,
             gpu_memory_utilization=gpu_memory_utilization,
             enable_prefix_caching=False,
             enable_chunked_prefill=False,
@@ -610,7 +649,7 @@ class TwoDSD:
         self.model, self.revision = model, revision
 
     def _init_inkling2(
-        self, model, drafter, options, schedule, kv_policy, revision, engine_kwargs
+        self, model, drafter, options, schedule, kv_policy, revision, engine_kwargs, config_path
     ) -> None:
         """Engine-free construction: the model on ``device`` (default ``cuda``)
         with ``precision`` (``served``) and weight ``dtype`` (``bfloat16``), all
@@ -624,14 +663,12 @@ class TwoDSD:
         without a drafter, read out at the final loop only).
         ``loops`` runs a variable-loop checkpoint with that many passes instead
         of its own count (the model's output is then the readout of that pass);
-        ``drafter_of_other_loops=True`` lets a drafter trained at another pass
-        count of the same checkpoint draft for it."""
+        its drafter, trained at the checkpoint's own count, drafts for it."""
         import torch
         from transformers import AutoTokenizer
 
         known = {"device", "precision", "dtype", "experts", "plain", "runner", "drafter_cuda_graph",
-                 "draft_confidence", "tensor_cores", "frozen_suffix", "draft_vocab",
-                 "drafter_of_other_target", "loops", "drafter_of_other_loops"}
+                 "tensor_cores", "loops"}
         if set(engine_kwargs) - known:
             raise ValueError(
                 f"Inkling2 takes the engine arguments {sorted(known)}, not "
@@ -644,37 +681,33 @@ class TwoDSD:
             drafter = None
         elif chosen.get("k", INKLING2_BLOCK_SIZE) > 1 and drafter is None:
             raise ValueError("A drafter export is required for block_size > 1")
-        confidence = engine_kwargs.get("draft_confidence")
-        if confidence is not None and not 0 <= float(confidence) <= 1:
-            raise ValueError("draft_confidence is a probability")
-        if not Path(model).is_dir():
-            from huggingface_hub import snapshot_download
-
-            model = snapshot_download(model, revision=revision)
         # A run that names no stage and no depth takes the schedule of the number of
         # passes it runs; a named stage or depth keeps the Stage 2b (1, 2) preset
         # for what it leaves out, as before.
         from vllm.model_executor.models.looped_kv import loop_count
 
-        passes = engine_kwargs.get("loops") or loop_count(
-            json.loads((Path(model) / "config.json").read_text())
-        )
+        passes = engine_kwargs.get("loops") or loop_count(json.loads(config_path.read_text()))
         named = any(name in chosen for name in ("stage", "d1", "d2"))
         settings = {**(preset(INKLING2) if named else inkling2_preset(passes)), **chosen}
         if plain:
             settings.update(stage="stage1", k=1)
-        # The executor's own check, before a checkpoint of tens of GiB loads.
-        if not engine_kwargs.get("frozen_suffix", True) and settings["stage"] != "stage1":
-            raise ValueError("Only greedy Stage 1 can drop the suffix its review rejects")
         if drafter is not None and not Path(drafter).is_dir():
             from huggingface_hub import snapshot_download
 
             repo_id, _, drafter_revision = drafter.partition("@")
             drafter = snapshot_download(repo_id, revision=drafter_revision or None)
-        if drafter is not None and not engine_kwargs.get("drafter_of_other_target"):
-            check_inkling2_drafter_target(drafter, model)
         if drafter is not None:
+            check_inkling2_drafter_target(drafter, config_path.parent)
+        if drafter is not None:
+            if "k" not in chosen:
+                settings["k"] = min(settings["k"], drafter_block_limit(drafter))
             check_block_size(drafter, settings["k"])
+        if not Path(model).is_dir():
+            from huggingface_hub import snapshot_download
+
+            # hf_hub_download places config.json in snapshots/<commit>. Fetch the
+            # exact weights we checked, after the required drafter is usable.
+            model = snapshot_download(model, revision=config_path.parent.name)
         dtype = engine_kwargs.get("dtype", torch.bfloat16)
         runtime = inkling2_runtime(engine_kwargs)
         slow = inkling2_slow_path(engine_kwargs)
@@ -713,10 +746,6 @@ class TwoDSD:
             kv_window=window,
             runner=runtime["runner"],
             drafter_cuda_graph=runtime["drafter_cuda_graph"],
-            draft_confidence=engine_kwargs.get("draft_confidence"),
-            frozen_suffix=bool(engine_kwargs.get("frozen_suffix", True)),
-            draft_vocab=engine_kwargs.get("draft_vocab"),
-            drafter_of_other_loops=bool(engine_kwargs.get("drafter_of_other_loops", False)),
             **options,
         )
         self.tokenizer = AutoTokenizer.from_pretrained(model)
@@ -729,18 +758,24 @@ class TwoDSD:
         """
         if self.model_type == INKLING2:
             return list(INKLING2_EOS_TOKEN_IDS)
-        from transformers import GenerationConfig
+        engine = self.llm.llm_engine
+        config = engine.model_config
+        hf = config.hf_config
+        values = [getattr(hf, "eos_token_id", None), self.tokenizer.eos_token_id]
+        if (config.generation_config in ("auto", "vllm") and not config.hf_config_path
+                and hf.get_text_config(decoder=True) is hf):
+            # vLLM already loaded this checkpoint's generation settings. With no generation file,
+            # a noncomposite config can only contribute its own EOS, already in the union.
+            values.append(engine.input_processor.generation_config_fields.get("eos_token_id"))
+        else:
+            # A custom config path or a nested decoder may supply different settings to vLLM.
+            from transformers import GenerationConfig
 
+            try:
+                values.append(GenerationConfig.from_pretrained(self.model, revision=self.revision).eos_token_id)
+            except OSError:
+                pass
         ids = set()
-        # Dory's config.json has no eos_token_id; its generation_config.json does.
-        values = [getattr(self.llm.llm_engine.model_config.hf_config, "eos_token_id", None),
-                  self.tokenizer.eos_token_id]
-        try:
-            values.append(
-                GenerationConfig.from_pretrained(self.model, revision=self.revision).eos_token_id
-            )
-        except OSError:
-            pass  # No generation_config.json.
         for value in values:
             ids.update(value if isinstance(value, (list, tuple)) else [value])
         return sorted(v for v in ids if type(v) is int and v >= 0)
@@ -753,26 +788,42 @@ class TwoDSD:
         max_new_tokens: int | list[int] | None = None,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        proposal_top_p: float | None = 1.0,
+        proposal_top_p: float | None = None,
         seeds: list[int] | None = None,
         metadata: list[dict[str, Any]] | None = None,
         eos_token_ids: list[int] | None = None,
         warmup_requests: int = 2,
         journal_path: str | None = None,
         keep_per_call: bool = False,
+        keep_runtime: bool = True,
+        prewarm_tree_graphs: bool | None = None,
     ) -> list[dict[str, Any]]:
         """Generate one sequence per prompt (token ids, or text tokenized as is).
 
-        The output budget is ``max_new_tokens`` (one value or one per prompt), or
-        ``max_total_tokens`` minus the prompt length (default: ``max_model_len``). Sampling uses
-        ``temperature`` > 0 and ``top_p``; the early-loop proposals are not
-        truncated (``proposal_top_p=1.0``), which keeps sampling lossless.
+        An explicit ``max_new_tokens`` (one integer or one per prompt) takes precedence over
+        ``max_total_tokens``. Otherwise the budget is the total limit (default: ``max_model_len``)
+        minus the prompt length. Each prompt must leave room for at least one generated token. Sampling uses
+        ``temperature`` > 0 and ``top_p``. ``proposal_top_p`` cuts the early-loop
+        proposals: by default 1.0 (not cut), and for Inkling2 the value of ``top_p``.
+        Any value keeps the distribution of the outputs.
+        Every call first runs ``warmup_requests`` short warmups, which are not returned. The worker
+        retains one compatible runner, drafter and their graphs. Pass
+        ``keep_runtime=False`` to release those buffers when this call finishes.
+        For recurrent vLLM targets, ``prewarm_tree_graphs=False`` captures target graphs
+        as requests reach each shape. The default prewarms the existing target grid.
+        On Dory the capture order can change fixed-seed sampling trajectories.
         Results hold ``output_ids``, ``prefill_seconds``, ``decode_seconds``,
         ``max_new``, ``stopped_by_eos``, executor statistics and the entries of
-        the matching ``metadata`` dict (e.g. a question id).
+        the matching ``metadata`` dict (e.g. a question id). Worker result
+        fields take precedence when a metadata key has the same name.
         """
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError("temperature must be finite and nonnegative")
+        if temperature > 0 and not (0 < top_p <= 1 and (proposal_top_p is None or 0 < proposal_top_p <= 1)):
+            raise ValueError("top_p and proposal_top_p must be in (0, 1] when sampling")
         eos = self.eos_token_ids() if eos_token_ids is None else list(eos_token_ids)
-        total = max_total_tokens or self.options["max_model_len"]
+        capacity = self.options["max_model_len"]
+        total = capacity if max_total_tokens is None else max_total_tokens
         requests = []
         for index, prompt in enumerate(prompts):
             prompt_ids = (
@@ -784,6 +835,14 @@ class TwoDSD:
                 budget = max_new_tokens
             else:
                 budget = total - len(prompt_ids)
+            try:
+                budget = operator.index(budget)
+            except TypeError:
+                raise ValueError(f"Prompt {index} requires an integer output budget") from None
+            if not prompt_ids or not 1 <= budget <= capacity - len(prompt_ids):
+                raise ValueError(f"Prompt {index} needs a nonempty input and a positive output budget within "
+                                 f"the model capacity max_model_len={capacity} "
+                                 f"(prompt length {len(prompt_ids)}, output budget {budget})")
             request = {"prompt_ids": prompt_ids, "max_new": budget, "eos_token_ids": eos}
             if temperature > 0:
                 request["seed"] = seeds[index] if seeds is not None else index
@@ -791,10 +850,15 @@ class TwoDSD:
                 request["metadata"] = dict(metadata[index])
             requests.append(request)
         options = dict(self.options)
+        if prewarm_tree_graphs is not None:
+            if self.model_type == INKLING2:
+                raise ValueError("Inkling2 captures its target graphs on demand")
+            options["prewarm_tree_graphs"] = prewarm_tree_graphs
         if temperature > 0:
             options.update(temperature=temperature, top_p=top_p)
-            if proposal_top_p is not None:
-                options["proposal_top_p"] = proposal_top_p
+            if proposal_top_p is None:
+                proposal_top_p = top_p if self.model_type == INKLING2 else 1.0
+            options["proposal_top_p"] = proposal_top_p
         [reply] = self.llm.collective_rpc(
             "run_2dsd",
             timeout=None,
@@ -804,6 +868,7 @@ class TwoDSD:
                 warmup_requests=warmup_requests,
                 journal_path=journal_path,
                 keep_per_call=keep_per_call,
+                keep_runtime=keep_runtime,
             ),
         )
         return reply

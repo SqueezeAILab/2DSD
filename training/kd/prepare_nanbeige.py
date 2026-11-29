@@ -1,8 +1,12 @@
 """Retokenize the D_OT3 KD messages for Nanbeige (CPU only; no response generation).
 
-Reads the normalized D_OT3 message shards (training/README.md) and renders each conversation with
+Reads the normalized D_OT3 message shards and renders each conversation with
 Nanbeige's native template (enable_thinking, preserve_thinking), then writes a DocumentStore:
 <split>.jsonl, <split>.index.json, <split>.packs.json, exclusions.json and manifest.json.
+
+The parent directory contains manifest.json with shard hashes, ordered record IDs per split and Nanbeige
+tokenizer hashes under config.tokenizers; ready.json with data_ready and manifest_sha256; and
+shards/*.jsonl.gz rows with record_id, messages, prompt_history_sha256 and domain.
 
   python -m training.kd.prepare_nanbeige --parent D_OT3_DIR --out DATA_DIR [--tokenizer PATH]
 """

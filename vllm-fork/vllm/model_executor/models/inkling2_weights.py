@@ -897,9 +897,12 @@ class Inkling2Checkpoint:
         """Layers whose experts are currently held."""
         return tuple(sorted(self._experts))
 
-    def experts(self, layer_id: int) -> Inkling2Experts | Inkling2PackedExperts:
-        """Experts of ``layer_id``, read (and dequantized in dense mode) on the
-        first call and held until ``drop_experts``.
+    def experts(self, layer_id: int, *, cache: bool = True) -> Inkling2Experts | Inkling2PackedExperts:
+        """Read the experts of ``layer_id``, dequantizing in dense mode.
+
+        By default, keep them until ``drop_experts``. A caller that keeps its
+        own transformed weights can use ``cache=False``: reuse a loaded layer
+        when present and leave ownership of the raw cache to other consumers.
 
         Raises:
             ValueError: If the layer or the experts were not requested.
@@ -910,7 +913,9 @@ class Inkling2Checkpoint:
             raise ValueError(f"layer {layer_id} is not among the loaded {self.layers}")
         loaded = self._experts.get(layer_id)
         if loaded is None:
-            loaded = self._experts[layer_id] = self._load_experts(layer_id)
+            loaded = self._load_experts(layer_id)
+            if cache:
+                self._experts[layer_id] = loaded
         return loaded
 
     def drop_experts(self, layer_id: int | None = None) -> None:

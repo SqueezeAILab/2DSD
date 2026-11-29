@@ -13,8 +13,12 @@ import torch
 from .blocks import Packed
 
 
-def load_traces(path, max_len, limit=0, seed=0, expect=None):
-    """Non-degenerate traces of one pool file; `limit` keeps a seeded, domain-stratified subset.
+def load_traces(path, max_len, limit=0, seed=0, expect=None, keep_degenerate=False):
+    """Traces of one pool file; `limit` keeps a seeded, domain-stratified subset.
+
+    A trace whose response ends in repetition (`degenerate`) is left out, as in the paper's data, unless
+    `keep_degenerate`: then every response trains, as in speculators, whose regenerated responses run to
+    EOS or to the token budget and are all kept.
 
     `expect` maps fields of a trace row (its `model`, its `target_config_sha256`) to the values of the model
     the drafter trains for: a row that names another one is refused, so that the traces of one model do not
@@ -29,7 +33,8 @@ def load_traces(path, max_len, limit=0, seed=0, expect=None):
                                  "These are the traces of another model (--allow-other-target trains on them anyway)")
         if r["degenerate"]:
             stats["degenerate"] += 1
-            continue
+            if not keep_degenerate:
+                continue
         if len(r["output_ids"]) < 8:
             stats["too_short"] += 1
             continue

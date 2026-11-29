@@ -79,7 +79,7 @@ class Stub:
         return app
 
 
-def write_queue(out, items, budget, served="served-mini", target_name="mini@test"):
+def write_queue(out, items, budget, served="served-mini", target_name="mini@test", loop_stop=True):
     """A queue as traces.init leaves it, without rendering prompts."""
     target = out / "target"
     target.mkdir()
@@ -88,6 +88,8 @@ def write_queue(out, items, budget, served="served-mini", target_name="mini@test
                 "prompts": str(out), "budget": budget, "pools": ["train"], "sampled_fraction": 0.25,
                 "kv_policy": "full", "window": None, "served_model": served, "gpu_lock_dir": "",
                 "eos_token_ids": [EOS], "target_config_sha256": "abc"}
+    if not loop_stop:
+        settings["loop_stop"] = False
     queue = traces.queue_dir(out)
     queue.mkdir(parents=True)
     (queue / "init.json").write_text(json.dumps({"settings": settings}))
@@ -120,12 +122,12 @@ async def run_clients(out, stub, clients=1, concurrency=4):
 
 
 class ClientTests(unittest.TestCase):
-    def run_queue(self, items, budget=4096, clients=1):
+    def run_queue(self, items, budget=4096, clients=1, loop_stop=True):
         stub = Stub()
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         out = Path(self.directory.name)
-        write_queue(out, items, budget)
+        write_queue(out, items, budget, loop_stop=loop_stop)
         with patch.object(traces_remote, "BACKOFF_SECONDS", 0.01):
             asyncio.run(run_clients(out, stub, clients))
         rows = [r for path in sorted((out / "raw").glob("*.jsonl")) for r in traces.read_jsonl_partial(path)]
@@ -154,6 +156,22 @@ class ClientTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in collected], [i["id"] for i in items])
         self.assertFalse(any(r["degenerate"] for r in collected))
 
+    def test_restart_keeps_the_next_completed_trace_after_an_interrupted_append(self):
+        from unittest.mock import patch
+
+        for tail in (b'{"id":"unfinished', b'{"id":"complete"}'):
+            with self.subTest(tail=tail), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                write_queue(out, [item(0, 1)], 128)
+                raw = out / "raw" / "server-resume.jsonl"
+                raw.parent.mkdir(exist_ok=True)
+                raw.write_bytes(b'{"id":"previous"}\n' + tail)
+                with patch.object(traces_remote, "server_tag", return_value="resume"):
+                    asyncio.run(run_clients(out, Stub()))
+                wanted = ["previous", "p0"] if tail.endswith(b'unfinished') else ["previous", "complete", "p0"]
+                for read in (traces_remote.read_rows, traces.read_jsonl_partial):
+                    self.assertEqual([r["id"] for r in read(raw)], wanted)
+
     def test_requests_carry_token_ids_and_the_sampling_of_the_item(self):
         _, stub, _ = self.run_queue([item(0, 1), item(1, 1, sampled=True)])
         greedy, sampled = sorted(stub.bodies, key=lambda b: b["prompt"][1])
@@ -174,6 +192,16 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(row["output_ids"], full[:row["loop_onset"]])
         self.assertLess(row["generated_tokens"], 6000)  # stopped soon after the first looping window
         self.assertGreater(row["generated_tokens"], len(row["output_ids"]))
+
+    def test_without_the_loop_stop_a_looping_response_runs_to_its_budget(self):
+        out, stub, rows = self.run_queue([item(0, 4)], budget=60000, loop_stop=False)
+        row = rows["p0"]
+        full, reason = response_of([4, 100, 3, 4], 60000)
+        self.assertEqual((row["finish_reason"], row["loop_onset"]), (reason, None))
+        self.assertEqual(row["output_ids"], full)
+        self.assertEqual(row["generated_tokens"], len(full))
+        traces.collect(out)  # kept as a record: the trainer uses such a response with --keep-degenerate
+        self.assertTrue(traces.read_jsonl(out / "train.jsonl")[0]["degenerate"])
 
     def test_an_unfinished_queue_can_be_collected(self):
         out, _, _ = self.run_queue([item(0, 1), item(1, 1)])

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The 2DSD Authors
 """training.common.registry on CPU: the Inkling2 entry of configs/models.json (pinned, per-loop KV only,
-no drafter yet), the model_type -> family lookup, and the constants it shares with the vLLM fork."""
+its own DSpark export), the model_type -> family lookup, and the constants it shares with the vLLM fork."""
 import json
 import os
 import tempfile
@@ -58,16 +58,31 @@ class Inkling2Entry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "applies to Dory only"):
             registry.serving("ouro-1.4b-thinking", kv_policy="w64", with_drafter=False)
 
-    def test_a_drafter_is_required_but_not_registered(self):
-        """A model without drafters is a valid entry; a run that drafts must name its drafter."""
-        for variant in registry.VARIANTS:
-            self.assertIsNone(registry.pinned_drafter(MINI, variant))
-        for target in (None, "original"):
-            with (self.subTest(target=target),
-                  self.assertRaisesRegex(ValueError, f"{MINI} has no published drafter for its original target.*"
-                                         "--drafter, or --block-size 1")):
-                registry.serving(MINI, target)
+    def test_fixed_mini_has_no_registered_drafter(self):
+        """The fixed checkpoint drafts with an explicit export or runs without a drafter."""
+        for kind in registry.DRAFTER_TYPES:
+            for variant in registry.VARIANTS:
+                with self.subTest(kind=kind, variant=variant):
+                    self.assertIsNone(registry.pinned_drafter(MINI, variant, kind))
+        with self.assertRaisesRegex(ValueError, "inkling-2-mini has no published drafter for its original target"):
+            registry.serving(MINI)
+        self.assertIsNone(registry.serving(MINI, with_drafter=False)["drafter"])
         self.assertEqual(registry.serving(MINI, drafter="me/drafter@1")["drafter"], "me/drafter@1")
+
+    def test_registered_export_kinds_match_their_target_variants(self):
+        expected = {
+            ("inkling-2-mini-varloop", "original", "dflash"):
+                "minseo25/2dsd-inkling-2-mini-varloop-dflash-drafter",
+            ("inkling-2-mini-varloop", "original", "dflash2"):
+                "minseo25/2dsd-inkling-2-mini-varloop-dflash2-drafter",
+        }
+        for (name, target, kind), repo in expected.items():
+            with self.subTest(name=name, target=target, kind=kind):
+                resolved = registry.serving(name, target, drafter_type=kind)
+                self.assertEqual(resolved["drafter"], repo)
+        for variant in registry.VARIANTS:
+            self.assertIsNone(registry.pinned_drafter("ouro-1.4b-thinking", variant, "dspark"))
+            self.assertIsNone(registry.pinned_drafter(MINI, variant, "dflash2"))
 
     def test_an_entry_may_omit_its_drafters(self):
         """drafters absent, null or empty all mean "none": the drafter-free run works and a drafting run
@@ -83,43 +98,56 @@ class Inkling2Entry(unittest.TestCase):
 
 
 class DrafterKinds(unittest.TestCase):
+    def test_the_default_drafter_type_chooses_among_a_models_drafters(self):
+        name = "inkling-2-mini-varloop"
+        existing = registry.entry(name)
+        self.assertEqual(registry.serving(name)["drafter"], existing["dflash2_drafters"]["original"])
+        models = {name: dict(existing, default_drafter_type="dspark", drafters={"original": "org/vanilla@rev"})}
+        with patch.object(registry, "_registry", lambda: models):
+            self.assertEqual(registry.serving(name)["drafter"], existing["dspark_drafters"]["original"])
+            self.assertEqual(registry.serving(name, drafter_type="dflash")["drafter"], "org/vanilla@rev")
+            self.assertEqual(registry.serving(name, drafter_type="dflash2")["drafter"],
+                             existing["dflash2_drafters"]["original"])
+
     def test_a_registry_name_serves_the_drafter_of_the_kind_asked_for(self):
-        """`drafters` are a model's DFlash drafters (the default kind) and `dspark_drafters` its DSpark ones;
-        a kind without a published drafter is an error that names it, and an explicit drafter or a model
-        outside the registry takes no kind: the export tells what it is."""
+        """`drafters` are a model's DFlash drafters (the default kind), `dspark_drafters` its DSpark ones and
+        `dflash2_drafters` its DFlash-2 ones; a kind without a published drafter is an error that names it, and
+        an explicit drafter or a model outside the registry takes no kind: the export tells what it is."""
         models = {"m": {"repo_id": "org/looped", "revision": "0" * 40, "family": "ouro", "loops": 4,
                         "w64": "org/shared", "drafters": {"w64": "org/dflash", "original": "org/dflash-base"},
-                        "dspark_drafters": {"w64": "org/dspark"}}}
+                        "dspark_drafters": {"w64": "org/dspark"}, "dflash2_drafters": {"w64": "org/dflash2@abc"}}}
         with patch.object(registry, "_registry", lambda: models):
+            self.assertEqual(registry.DRAFTER_TYPES, ("dflash", "dspark", "dflash2"))
             self.assertEqual(registry.serving("m")["drafter"], "org/dflash")
-            self.assertEqual(registry.serving("m", drafter_kind="dflash")["drafter"], "org/dflash")
-            self.assertEqual(registry.serving("m", drafter_kind="dspark")["drafter"], "org/dspark")
+            self.assertEqual(registry.serving("m", drafter_type="dflash")["drafter"], "org/dflash")
+            self.assertEqual(registry.serving("m", drafter_type="dspark")["drafter"], "org/dspark")
+            self.assertEqual(registry.serving("m", drafter_type="dflash2")["drafter"], "org/dflash2@abc")
+            with self.assertRaisesRegex(ValueError, "m has no published dflash2 drafter for its original target"):
+                registry.serving("m", "original", drafter_type="dflash2")
             self.assertEqual(registry.pinned_drafter("m", "original", "dspark"), None)
             with self.assertRaisesRegex(ValueError, "m has no published dspark drafter for its original target"):
-                registry.serving("m", "original", drafter_kind="dspark")
-            self.assertIsNone(registry.serving("m", drafter_kind="dspark", with_drafter=False)["drafter"])
-            with self.assertRaisesRegex(ValueError, "the export itself tells its kind"):
-                registry.serving("m", drafter="local/export", drafter_kind="dspark")
-            with self.assertRaisesRegex(ValueError, "unknown drafter kind"):
+                registry.serving("m", "original", drafter_type="dspark")
+            self.assertIsNone(registry.serving("m", drafter_type="dspark", with_drafter=False)["drafter"])
+            with self.assertRaisesRegex(ValueError, "read from the drafter's config.json file"):
+                registry.serving("m", drafter="local/export", drafter_type="dspark")
+            with self.assertRaisesRegex(ValueError, "unknown drafter type"):
                 registry.pinned_drafter("m", "w64", "eagle")
-        with self.assertRaisesRegex(ValueError, "the export itself tells its kind"):
-            registry.serving("org/elsewhere", drafter_kind="dspark", with_drafter=False)
+        with self.assertRaisesRegex(ValueError, "read from the drafter's config.json file"):
+            registry.serving("org/elsewhere", drafter_type="dspark", with_drafter=False)
         # A model whose only drafter is a DSpark one (Inkling2) runs it without a kind; asking for DFlash is an error.
         only = {"i": {"repo_id": "org/inkling", "revision": "0" * 40, "family": "inkling2", "loops": 3, "w64": None,
                       "drafters": {}, "dspark_drafters": {"original": "org/dspark@abc"}}}
         with patch.object(registry, "_registry", lambda: only):
             self.assertEqual(registry.serving("i")["drafter"], "org/dspark@abc")
-            self.assertEqual(registry.serving("i", drafter_kind="dspark")["drafter"], "org/dspark@abc")
+            self.assertEqual(registry.serving("i", drafter_type="dspark")["drafter"], "org/dspark@abc")
             with self.assertRaisesRegex(ValueError, "i has no published drafter for its original target"):
-                registry.serving("i", drafter_kind="dflash")
-        # The released drafters are DFlash drafters, but for the variable-loop Inkling2 checkpoint's DSpark one,
-        # which is that model's drafter without a kind.
+                registry.serving("i", drafter_type="dflash")
         published = {(name, variant): registry.pinned_drafter(name, variant, "dspark")
                      for name in registry.names() for variant in registry.VARIANTS}
         varloop = ("minseo25/2dsd-inkling-2-mini-varloop-dspark-drafter", None)
         self.assertEqual({key: pin for key, pin in published.items() if pin},
                          {("inkling-2-mini-varloop", "original"): varloop})
-        self.assertEqual(registry.serving("inkling-2-mini-varloop")["drafter"], varloop[0])
+        self.assertEqual(registry.serving("inkling-2-mini-varloop", drafter_type="dspark")["drafter"], varloop[0])
 
 
 class FamilyLookup(unittest.TestCase):

@@ -43,16 +43,13 @@ round.
 Inkling2 (inkling-2-mini, inkling-2-mini-varloop, or a checkpoint of model_type inkling2_loop) runs
 without a vLLM engine, on its own tree runner. By default that is the static
 runner on tensor cores with the drafter's CUDA graphs, and packed experts when
-humming-kernels >= 0.1.20 is importable (--humming DIR), dense ones otherwise
-(slower: the engine warns);
---runner, --experts, --no-tensor-cores and --no-drafter-cuda-graph select the
-other paths (--runner reference: one token at a time through the reference
-forward, the runner the others are checked against). Its target is original
-(per-loop KV): it has no KV sharing. The registry has the DSpark drafter of
-inkling-2-mini-varloop and none for inkling-2-mini yet (pass --drafter or
+humming-kernels >= 0.1.20 is importable (scripts/inkling-python), dense ones otherwise
+(slower: the engine warns). Its target is original
+(per-loop KV): it has no KV sharing. The registry has the drafters of
+inkling-2-mini-varloop (DFlash-2 by default) and none for inkling-2-mini (pass --drafter or
 --block-size 1). Its EOS ids are fixed to [200006].
 --method ar is the same runner decoding one token at a time; it is not the
-vendor's engine (scripts/inkling2/native_baseline.py measures that one).
+vendor's engine.
 --loops R runs a variable-loop checkpoint with R passes, by default on the
 fastest measured schedule of that R. --shard I/N runs every
 N-th prompt of the order, for one process per GPU with its own --out.
@@ -75,63 +72,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))  # training.common.registry reads configs/models.json
+from scripts.inkling2.common import (  # noqa: E402
+    LOOP_DISTINCT, LOOP_NGRAM, LOOP_TAIL, TABLE_BENCHMARK, capped, completed_requests,
+    identity_mismatch, parse_jsonl, prepare_append, read_jsonl, repetitive, request_seed, scan_jsonl,
+)
 from training.common import registry  # noqa: E402
+from training.common.cli import check_sampling_args  # noqa: E402
 
-LOOP_TAIL, LOOP_NGRAM, LOOP_DISTINCT = 2048, 16, 0.5
 # The settings that change a run's results; with the prompts file's sha256 they form its run identity.
 IDENTITY = ("model", "revision", "drafter", "method", "temperature", "top_p", "seed", "stage", "block_size",
             "d1", "d2", "kv_policy")
 # Families without an engine model in this vLLM build: --method ar runs their own runner.
 NO_AR_ENGINE = ("inkling2",)
-
-
-def request_seed(seed: int, row_id: str, repeat: int = 0) -> int:
-    """Per-request sampling seed, the same for every method."""
-    digest = hashlib.sha256(f"{seed}:{row_id}:{repeat}".encode()).digest()
-    return int.from_bytes(digest[:4], "little")
-
-
-def repetitive(output_ids: list[int], capped: bool) -> bool:
-    tail = output_ids[-LOOP_TAIL:]
-    grams = [tuple(tail[i : i + LOOP_NGRAM]) for i in range(len(tail) - LOOP_NGRAM + 1)]
-    return bool(capped) and len(set(grams)) / max(len(grams), 1) < LOOP_DISTINCT
-
-
-def parse_jsonl(path: Path) -> tuple[list[dict], int | None]:
-    """Records of a JSONL file and the byte offset of a torn final line (None without one).
-
-    Only the final line may be incomplete (an interrupted run); any other malformed line raises.
-    """
-    lines = path.read_bytes().split(b"\n") if path.exists() else []
-    rows, start = [], 0
-    for number, line in enumerate(lines, 1):
-        if line.strip():
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                if any(rest.strip() for rest in lines[number:]):
-                    raise ValueError(f"{path}: line {number} is not a valid JSON record "
-                                     "(only an interrupted final line is skipped)") from None
-                return rows, start
-        start += len(line) + 1
-    return rows, None
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    return parse_jsonl(path)[0]
-
-
-def prepare_append(path: Path) -> None:
-    """Drop a torn final line and end the last record with a newline, so appended records stay readable."""
-    if not path.exists():
-        return
-    torn = parse_jsonl(path)[1]
-    with path.open("r+b") as handle:
-        end = handle.truncate(torn) if torn is not None else handle.seek(0, os.SEEK_END)
-        if end:
-            handle.seek(end - 1)
-            if handle.read(1) != b"\n":
-                handle.write(b"\n")
+INKLING_NUCLEUS_POLICY = "canonical_final_loop_bounded_proposals_v1"
+INKLING_VARLOOP_NUCLEUS_POLICY = "row_local_top256_full_fallback_v1"
 
 
 def run_identity(args, prompts_bytes: bytes) -> dict:
@@ -141,6 +95,19 @@ def run_identity(args, prompts_bytes: bytes) -> dict:
     pinned repository and revision). Local model and drafter directories are recorded as absolute paths,
     so another spelling of the same directory resumes; Hugging Face ids are recorded as given."""
     identity = {key: getattr(args, key) for key in IDENTITY}
+    if args.family == "inkling2" and args.temperature > 0:
+        proposal_p = getattr(args, "proposal_top_p", None)
+        truncated_proposal = args.method == "2dsd" and proposal_p is not None and proposal_p < 1
+        if args.top_p < 1 or truncated_proposal:
+            from vllm.v1.spec_decode.twodsd import _config
+
+            loop = _config(args.model, args.revision)["text_config"]["loop_config"]
+            if loop["is_varloop"] is True:
+                # Full-depth Stage 1 has no shallow proposal distribution.
+                if args.top_p < 1 or (args.d1 or 1) < (getattr(args, "loops", None) or loop["num_passes"]):
+                    identity["inkling_nucleus_policy"] = INKLING_VARLOOP_NUCLEUS_POLICY
+            elif args.top_p < 1:
+                identity["inkling_nucleus_policy"] = INKLING_NUCLEUS_POLICY
     # Inkling2's runtime (the engine's defaults and the flags): its runners and arithmetics can differ at
     # near-ties and its drafter graphs change the drafts, so a run resumes only under the runtime that
     # started it. Recorded where it departs from the batched runner on the reference arithmetic.
@@ -150,15 +117,12 @@ def run_identity(args, prompts_bytes: bytes) -> dict:
     for key in ("tensor_cores", "experts", "drafter_cuda_graph"):
         if runtime.get(key) not in (None, False):
             identity[key] = runtime[key]
-    # Whether Humming's expert GEMM runs: from --humming DIR or the environment's own installation.
+    # Whether Humming's expert GEMM runs (scripts/inkling-python supplies it).
     if getattr(args, "expert_backend", None) == "humming":
         identity["humming"] = True
-    if getattr(args, "engine_kwargs", {}).get("drafter_of_other_target"):  # a deliberate transfer
-        identity["drafter_of_other_target"] = True
     # Another number of passes is another model output; a registry name's own count is not recorded.
-    for key in ("loops", "drafter_of_other_loops"):
-        if getattr(args, "engine_kwargs", {}).get(key):
-            identity[key] = args.engine_kwargs[key]
+    if getattr(args, "engine_kwargs", {}).get("loops"):
+        identity["loops"] = args.engine_kwargs["loops"]
     if getattr(args, "proposal_top_p", None) is not None:  # other proposals: other draws under a seed
         identity["proposal_top_p"] = args.proposal_top_p
     for key in ("model", "drafter"):
@@ -166,18 +130,6 @@ def run_identity(args, prompts_bytes: bytes) -> dict:
             identity[key] = str(Path(identity[key]).resolve())
     identity["prompts_sha256"] = hashlib.sha256(prompts_bytes).hexdigest()
     return identity
-
-
-def identity_mismatch(rows: list[dict], identity: dict) -> str | None:
-    """Why result rows are not of the run with this identity, or None if they all are."""
-    for row in rows:
-        recorded = row.get("run_identity")
-        if not isinstance(recorded, dict):
-            return "rows without a run identity"
-        changed = sorted(k for k in identity.keys() | recorded.keys() if recorded.get(k) != identity.get(k))
-        if changed:
-            return "different " + ", ".join(changed)
-    return None
 
 
 def eos_ids(model: str, revision: str | None, tokenizer, config) -> list[int]:
@@ -304,30 +256,27 @@ def record_metadata(row: dict, identity: dict) -> dict:
     }
 
 
-def capped(row: dict) -> bool:
-    """Stopped by the output budget rather than by EOS."""
-    return not row["stopped_by_eos"] and len(row["output_ids"]) >= row["max_new"]
-
-
-TABLE_BENCHMARK = {"aime24": "aime24/25", "aime25": "aime24/25"}  # one column in the paper's tables
-
-
 def summarize(paths: list[Path]) -> None:
     print(f"{'run':40s} {'benchmark':12s} {'n':>5s} {'tok/s':>9s} {'tok/s (rep.-filtered)':>22s}")
     for path in paths:
-        rows = read_jsonl(path)
         groups = collections.defaultdict(list)
-        for row in rows:
-            groups[TABLE_BENCHMARK.get(row["benchmark"], row["benchmark"])].append(row)
-            groups["all"].append(row)
-        for name, items in sorted(groups.items(), key=lambda kv: (kv[0] == "all", kv[0])):
+
+        def count(row):
+            # Keep the per-request scalars, so throughput uses the original ordered sums.
+            timing = (len(row["output_ids"]) - 1, row["decode_seconds"],
+                      not repetitive(row["output_ids"], capped(row)))
+            groups[TABLE_BENCHMARK.get(row["benchmark"], row["benchmark"])].append(timing)
+            groups["all"].append(timing)
+
+        scan_jsonl(path, count)
+        for name, timings in sorted(groups.items(), key=lambda kv: (kv[0] == "all", kv[0])):
             def rate(selected):
-                tokens = sum(len(r["output_ids"]) - 1 for r in selected)
-                seconds = sum(r["decode_seconds"] for r in selected)
+                tokens = sum(r[0] for r in selected)
+                seconds = sum(r[1] for r in selected)
                 return tokens / seconds if seconds > 0 else float("nan")
 
-            clean = [r for r in items if not repetitive(r["output_ids"], capped(r))]
-            print(f"{path.name[:40]:40s} {name:12s} {len(items):5d} {rate(items):9.1f} {rate(clean):22.1f}")
+            clean = [r for r in timings if r[2]]
+            print(f"{path.name[:40]:40s} {name:12s} {len(timings):5d} {rate(timings):9.1f} {rate(clean):22.1f}")
 
 
 def main(argv=None) -> None:
@@ -341,17 +290,20 @@ def main(argv=None) -> None:
     parser.add_argument("--revision", help="revision of the target repository (replaces a base model's pin)")
     parser.add_argument("--drafter", help="drafter export (local path, Hugging Face id, or id@revision); "
                         "overrides a registry name's drafter")
-    parser.add_argument("--drafter-kind", choices=registry.DRAFTER_KINDS,
+    parser.add_argument("--drafter-type", choices=registry.DRAFTER_TYPES,
                         help="registry names only: the drafter of the target to run, dflash (the paper's; the default "
-                        "where the model has one) or dspark; an export given by --drafter tells its own kind")
+                        "where the model has one), dspark or dflash2; with --drafter the type is read from the drafter's "
+                        "config.json file")
+    parser.add_argument("--drafter-kind", dest="drafter_type", choices=registry.DRAFTER_TYPES,
+                        help=argparse.SUPPRESS)  # the earlier name of --drafter-type
     parser.add_argument("--prompts", type=Path, help="SUITE.prompts.jsonl from build_prompts.py")
     parser.add_argument("--out", type=Path, help="results JSONL (appended; finished ids of the same run are skipped)")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--proposal-top-p", type=float, metavar="P",
                         help="2DSD sampling: the top-p of the early-loop readouts, which only propose (default 1: "
-                             "not cut). Any value keeps the distribution of the outputs; the value of --top-p "
-                             "cuts the proposals like the target")
+                             "not cut; Inkling2: the value of --top-p, which cuts the proposals like the target). "
+                             "Any value keeps the distribution of the outputs")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="first N prompts of the shuffled order")
     parser.add_argument("--warmup", type=int, default=2, help="64-token warmup requests")
@@ -367,36 +319,11 @@ def main(argv=None) -> None:
     parser.add_argument("--kv-policy", choices=("w64", "native"),
                         help="Dory: w64 last-loop sharing or native per-loop KV; set by --target for a registry "
                         "name, required for a Dory checkpoint given by path or id. Inkling2 runs native only")
-    parser.add_argument("--experts", choices=("dense", "packed"),
-                        help="Inkling2 only: keep the experts packed (default on the static runner with "
-                        "humming-kernels >= 0.1.20, see --humming) or dequantized on the GPU (49 GiB of weights "
-                        "instead of 18 GiB)")
-    parser.add_argument("--runner", choices=("batched", "static", "reference"),
-                        help="Inkling2 only: the static tree runner (default: the measured one), the eager "
-                        "batched one or the reference path, which the static one is checked against")
-    parser.add_argument("--tensor-cores", action=argparse.BooleanOptionalAction,
-                        help="Inkling2 only: FastInkling2, the served arithmetic with matrix products on tensor "
-                        "cores; the static runner then also reads keys and values with its attention kernel "
-                        "(default: on)")
-    parser.add_argument("--drafter-cuda-graph", action=argparse.BooleanOptionalAction,
-                        help="Inkling2 only: the drafter adapter replays its drafting from CUDA graphs "
-                        "(default: on)")
-    parser.add_argument("--drafter-of-other-target", action="store_true",
-                        help="Inkling2 only: run a drafter that was trained against another checkpoint (refused "
-                             "by default: checkpoints of one architecture take each other's drafters silently)")
     parser.add_argument("--loops", type=int, metavar="R",
                         help="Inkling2 variable-loop checkpoints only: run R passes instead of the checkpoint's "
                              "own count; the output is then the readout of pass R, another model output. Without "
                              "--stage, --d1 and --d2 the schedule is the fastest measured one of R: (r1, r2) = "
                              "(1, 2) for R = 3, r1 = 2 alone for R = 4, (r1, r2) = (2, 4) for R = 5")
-    parser.add_argument("--drafter-of-other-loops", action="store_true",
-                        help="Inkling2 only, with --loops: draft with a drafter that was trained at another "
-                             "number of passes of the same checkpoint (refused by default)")
-    parser.add_argument("--humming", type=Path, metavar="DIR",
-                        help="Inkling2 only: directory of humming-kernels >= 0.1.20 (uv pip install --target DIR "
-                        "--no-deps humming-kernels==0.1.20), put first on the import path. On the default "
-                        "runtime (static runner, tensor cores, packed experts) the routed experts then run on "
-                        "Humming's packed expert GEMM; an error with a runtime that would not use it")
     parser.add_argument("--shard", help="I/N: only prompts I, I + N, ... of the shuffled (and limited) order; "
                         "give every shard its own --out")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.5,
@@ -406,6 +333,7 @@ def main(argv=None) -> None:
     if args.summarize:
         summarize(args.summarize)
         return
+    check_sampling_args(parser, args)
     if not (args.model and args.prompts and args.out):
         parser.error("--model, --prompts and --out are required")
     own = registry.entry(args.model) if args.model in registry.names() else {}
@@ -413,7 +341,7 @@ def main(argv=None) -> None:
         args.loops = None  # the checkpoint's own count: the run of no --loops, and recorded as such
     try:
         resolved = registry.serving(args.model, args.target, revision=args.revision, drafter=args.drafter,
-                                    kv_policy=args.kv_policy, drafter_kind=args.drafter_kind,
+                                    kv_policy=args.kv_policy, drafter_type=args.drafter_type,
                                     with_drafter=args.method == "2dsd" and args.block_size != 1)
     except ValueError as error:
         parser.error(str(error))
@@ -433,20 +361,17 @@ def main(argv=None) -> None:
     if family == "dory" and args.kv_policy is None:
         parser.error("--kv-policy is required for Dory (w64 or native)")
     own_runner = family in NO_AR_ENGINE
+    args.family = family
     if own_runner:
         if args.kv_policy not in (None, "native"):
             parser.error("Inkling2 runs with per-loop KV only (--kv-policy native)")
         args.kv_policy = "native"
-    elif args.experts is not None or args.runner is not None:
-        parser.error("--experts and --runner apply to Inkling2 only")
-    elif args.tensor_cores is not None or args.drafter_cuda_graph is not None or args.humming:
-        parser.error("--tensor-cores, --drafter-cuda-graph and --humming apply to Inkling2 only")
-    elif args.drafter_of_other_target:
-        parser.error("--drafter-of-other-target applies to Inkling2 only")
-    elif args.loops is not None or args.drafter_of_other_loops:
-        parser.error("--loops and --drafter-of-other-loops apply to Inkling2 only")
+    elif args.loops is not None:
+        parser.error("--loops applies to Inkling2 only")
     if args.proposal_top_p is not None and (args.method != "2dsd" or args.temperature <= 0):
         parser.error("--proposal-top-p applies to 2DSD sampling")
+    if own_runner and args.method == "2dsd" and args.temperature > 0 and args.proposal_top_p is None:
+        args.proposal_top_p = args.top_p  # Inkling2 cuts its proposals like the target by default
     if args.method == "2dsd" and args.stage is None and args.d1 is None and args.d2 is None:
         from vllm.v1.spec_decode.twodsd import best_schedule
 
@@ -454,29 +379,17 @@ def main(argv=None) -> None:
         # at another number of passes): named here, so that the run identity records it.
         for name, value in best_schedule(args.model, args.revision, args.loops).items():
             setattr(args, name, value)
-    if args.humming:
-        sys.path.insert(0, str(args.humming))
     args.engine_kwargs = {}
     if own_runner:
         from vllm.v1.spec_decode.twodsd import inkling2_expert_backend, inkling2_runtime
 
-        chosen = {"experts": args.experts, "runner": args.runner, "tensor_cores": args.tensor_cores,
-                  "drafter_cuda_graph": None if args.method == "ar" else args.drafter_cuda_graph}  # ar: no drafter
-        args.engine_kwargs.update({name: value for name, value in chosen.items() if value is not None})
-        # The runtime the engine takes by its defaults and these flags: it is part of the run identity.
+        # The runtime the engine takes by its defaults: it is part of the run identity.
         args.runtime = inkling2_runtime(args.engine_kwargs)
         args.expert_backend = inkling2_expert_backend(args.runtime)
-        if args.method == "ar":
+        if args.method == "ar":  # plain decoding has no drafter graphs
             args.runtime.pop("drafter_cuda_graph", None)
-        if args.humming and args.expert_backend != "humming":
-            parser.error(f"--humming {args.humming}: Humming's expert GEMM would not run (it needs humming-kernels "
-                         ">= 0.1.20 in that directory, the static runner, tensor cores and packed experts)")
-    if args.drafter_of_other_target and args.method != "ar":
-        args.engine_kwargs["drafter_of_other_target"] = True
     if args.loops is not None:
         args.engine_kwargs["loops"] = args.loops
-    if args.drafter_of_other_loops and args.method != "ar":
-        args.engine_kwargs["drafter_of_other_loops"] = True
     if own_runner and args.method == "ar":  # the runner decodes one token at a time, without a drafter
         args.engine_kwargs["plain"] = True
         args.drafter = None
@@ -498,14 +411,16 @@ def main(argv=None) -> None:
         rows = rows[shard::shards]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     identity = run_identity(args, prompts_bytes)
-    finished = read_jsonl(args.out)
-    mismatch = identity_mismatch(finished, identity)
+    done, mismatch = completed_requests(args.out, identity)
     if mismatch:
         parser.error(f"{args.out} holds results of another run ({mismatch}); choose a new --out")
-    done = {r["id"] for r in finished}
     pending = [r for r in rows if r["id"] not in done]
     print(f"{len(pending)} of {len(rows)} prompts pending", file=sys.stderr)
     if pending:
+        for row in pending:
+            total = row["max_total_tokens"]
+            if not isinstance(total, int) or not 0 < len(row["prompt_ids"]) < total:
+                parser.error(f"{row['id']}: max_total_tokens must be an integer greater than the nonempty prompt length")
         prepare_append(args.out)
         (run_2dsd if args.method == "2dsd" or own_runner else run_ar)(args, pending, args.out, identity)
     summarize([args.out])

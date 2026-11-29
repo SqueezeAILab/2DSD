@@ -78,6 +78,26 @@ def test_clip_heads_is_the_reference_clip(width, threshold):
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("tokens,width,has_history", [(0, 4, True), (1, 4, False), (2, 4, True),
+                                                     (5, 1, False), (137, 4, True)])
+def test_sequence_conv_matches_rounded_values_and_next_history(tokens, width, has_history, dynamic):
+    heads, channels = 3, 195
+    # Exercise column, row and head strides, terminal tiles, and sub-kernel-length chunks.
+    x = draw(tokens, 2 * channels)[:, ::2]
+    w = draw(width, channels).T if not dynamic else draw(channels, width).T
+    history = draw(2 * (width - 1), channels)[::2] if has_history else None
+    taps = draw(tokens, heads, 2 * width)[:, :, ::2] if dynamic else None
+    expected, next_history = ref.short_conv(x, w, history, taps)
+    for save_history in (False, True):
+        output, tail = ops.sequence_conv(x, w, history, taps, save_history=save_history)
+        assert torch.equal(output, stored(expected))
+        if save_history:
+            assert torch.equal(tail, next_history)
+        else:
+            assert tail is None
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
 def test_conv_rows_reads_its_history_from_the_tree_or_the_prefix(dynamic):
     channels, kernel, heads, planes, slots = 1024, 4, 8, 3, 9
     x = draw(ROWS, channels, seed=1)
@@ -138,6 +158,17 @@ def test_routing_activation_and_sums_are_the_reference_s():
     a, b, c = draw(ROWS, H, seed=3), draw(ROWS, H, seed=4), draw(ROWS, H, seed=5)
     assert torch.equal(ops.sum_rows(a, b.to(HALF), c.to(HALF), out_dtype=torch.float32), stored((a + b) + c))
     assert torch.equal(ops.sum_rows(a.to(HALF), b.to(HALF)).float(), stored(a + b))
+
+
+@pytest.mark.parametrize("rows,hidden,widths", [(0, 64, (97, 32, 16)), (1, 65, (28, 37, 130)),
+                                              (17, 256, (77, 64, 64)), (65, 513, (177, 67, 16))])
+def test_grouped_qkv_matches_each_ordered_projection(rows, hidden, widths):
+    # A slice with gaps between rows and streams catches assumptions about packed input storage.
+    x = draw(3, 2 * rows + 1, hidden).to(HALF)[:, 1::2]
+    weights = [draw(n, hidden, seed=i + 1).to(HALF) for i, n in enumerate(widths)]
+    got = ops.project_qkv(x, *weights)
+    for stream, weight, output in zip(x, weights, got):
+        assert torch.equal(output, ops.gemv_any(stream, weight, HALF))
 
 
 @pytest.mark.parametrize("rows,inputs,outputs", [(1, 4608, 64), (7, 64, 4608), (20, 4608, 64)])

@@ -8,6 +8,10 @@ supported-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 
+[[manifest.dependency-metadata]]
+name = "humming-kernels"
+version = "0.1.20"
+
 [[package]]
 name = "accelerate"
 version = "1.15.0"

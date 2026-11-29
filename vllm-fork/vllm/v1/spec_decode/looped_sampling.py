@@ -8,6 +8,36 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
+def _scatter_nucleus(
+    scores, indices, mass, out, p, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(1).to(tl.int64) * WIDTH
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    cumulative = tl.load(mass + row + col, col < WIDTH, other=0)
+    # Match the canonical mask, including equality, NaNs and the final element.
+    cutoff = 1.0 - tl.cast(p, tl.float32)
+    keep = (col < WIDTH) & (~(cumulative <= cutoff) | (col == WIDTH - 1))
+    token = tl.load(indices + row + col, keep, other=0)
+    score = tl.load(scores + row + col, keep, other=0)
+    tl.store(out + row + token, score, keep)
+
+
+def canonical_nucleus_logits(scaled, top_p):
+    """Filter contiguous FP32 CUDA logits with vLLM's exact ascending cutoff."""
+    scores, indices = scaled.sort(dim=-1, descending=False)
+    mass = scores.softmax(dim=-1, dtype=torch.float32)
+    torch.cumsum(mass, dim=-1, out=mass)
+    # The sorted positions and the reduction order are vLLM's. Fill vocabulary
+    # order linearly, then scatter only the scores the mask retains.
+    scaled.fill_(-float("inf"))
+    rows, width = scaled.shape
+    _scatter_nucleus[(triton.cdiv(width, 256), rows)](
+        scores, indices, mass, scaled, top_p, width, 256
+    )
+    return scaled
+
+
+@triton.jit
 def _gather_probabilities(addresses, output, COUNT: tl.constexpr, BLOCK: tl.constexpr):
     indices = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     pointers = tl.load(addresses + indices, mask=indices < COUNT, other=0)

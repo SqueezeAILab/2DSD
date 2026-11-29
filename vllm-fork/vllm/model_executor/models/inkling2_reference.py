@@ -333,13 +333,13 @@ class Inkling2Cache:
 class Inkling2Readout:
     """Readout at one depth: the coda on the state after that pass, with keys, values and conv states of its own.
 
-    hidden [T, H] is the final-norm output (the unembedding's input), argmax [T] the served-vocabulary argmax,
+    hidden [T, H] is the final-norm output (the unembedding's input), argmax [T] the optional served-vocabulary argmax,
     logits [T, V] the softcapped logits if requested, experts [coda layers, T, top_k] the routed expert ids,
     taps the inputs [T, H] of the requested coda layers at this depth.
     """
 
     hidden: torch.Tensor
-    argmax: torch.Tensor
+    argmax: torch.Tensor | None
     logits: torch.Tensor | None
     experts: torch.Tensor
     taps: dict = field(default_factory=dict)
@@ -613,7 +613,7 @@ class NativeInkling2:
 
     @torch.no_grad()
     def forward(self, tokens, *, num_passes=None, depths=None, taps=(), cache=None, return_logits=False,
-                pass_end=True, release_experts=False, coda_taps=()):
+                pass_end=True, release_experts=False, coda_taps=(), return_argmax=True, plane_sink=None):
         """Teacher-forced forward of a token vector [T] (or of the next T tokens of `cache`).
 
         num_passes is the number of core passes (default: the checkpoint's; any positive count runs) and
@@ -622,8 +622,25 @@ class NativeInkling2:
         need depth num_passes. coda_taps are coda layers whose input block every readout returns (its taps):
         the coda at each depth, where taps reach only the model's own. return_logits adds the full logits of
         every depth, pass_end the end-of-pass blocks, and release_experts drops each layer's experts from the
-        checkpoint after its last use.
+        checkpoint after its last use. Set return_argmax=False when consuming the hidden states without
+        token predictions, as in serving prefill where only the final prompt token needs the vocabulary head.
+        For a fresh prompt, plane_sink(layer, index, plane) takes ownership of each completed KV and
+        convolution plane during the forward. This lets a caller copy directly to its own prefix storage.
         """
+        return self._forward(tokens, num_passes=num_passes, depths=depths, taps=taps, cache=cache,
+                             return_logits=return_logits, pass_end=pass_end, release_experts=release_experts,
+                             coda_taps=coda_taps, return_argmax=return_argmax, plane_sink=plane_sink,
+                             serving=False)
+
+    @torch.no_grad()
+    def prefill(self, tokens, *, num_passes, depths, taps, cache=None, plane_sink=None):
+        """Populate every requested KV/conv plane and return the final hidden and named feature taps."""
+        return self._forward(tokens, num_passes=num_passes, depths=depths, taps=taps, cache=cache,
+                             return_logits=False, pass_end=False, release_experts=False, coda_taps=(),
+                             return_argmax=False, plane_sink=plane_sink, serving=True)
+
+    def _forward(self, tokens, *, num_passes, depths, taps, cache, return_logits, pass_end, release_experts,
+                 coda_taps, return_argmax, plane_sink, serving):
         c = self.config
         core, layers = c.core_layers, c.num_hidden_layers
         passes = c.num_passes if num_passes is None else num_passes
@@ -639,11 +656,24 @@ class NativeInkling2:
         taps = set(taps)
         if any(not 0 <= visit <= final for visit in taps):
             raise ValueError(f"taps must be visit ids in [0, {final}]")
+        if serving and passes not in depths:
+            raise ValueError("Serving prefill requires a readout at the target depth")
         if passes not in depths and any(visit >= coda for visit in taps):
             raise ValueError(f"taps from visit {coda} on need a readout at depth {passes}")
         coda_taps = set(coda_taps)
         if any(not core.stop <= layer < layers for layer in coda_taps):
             raise ValueError(f"coda_taps are layers in [{core.stop}, {layers})")
+        visit = self._layer
+        if plane_sink is not None:
+            if cache is not None:
+                raise ValueError("A plane sink consumes a fresh prompt and cannot extend an existing cache")
+            cache = Inkling2Cache()
+
+            def visit(run, layer, index, blocks, partial, bank):
+                output = self._layer(run, layer, index, blocks, partial, bank)
+                plane_sink(layer, index, cache.planes.pop((layer, index)))
+                return output
+
         if cache is not None:
             cache.bind((passes, depths))
         start = 0 if cache is None else cache.length
@@ -655,25 +685,45 @@ class NativeInkling2:
             if visit in taps:
                 features[visit] = partial
 
+        def visit_coda(layer, depth, blocks, partial):
+            if depth == passes:
+                tap(layer + (passes - 1) * len(core), partial)
+            return visit(run, layer, depth, blocks, partial, None)
+
         blocks = []
         partial = self.embed_tokens(tokens)
         for layer in range(core.start):
             tap(layer, partial)
-            blocks, partial, ids = self._layer(run, layer, 0, blocks, partial, None)
-            routed.append(ids)
+            blocks, partial, ids = visit(run, layer, 0, blocks, partial, None)
+            if not serving:
+                routed.append(ids)
             release(layer)
         prelude, bank = (blocks, partial), None
         for depth in range(1, passes + 1):
             blocks, partial = prelude
             for layer in core:
                 tap(layer + (depth - 1) * len(core), partial)
-                blocks, partial, ids = self._layer(run, layer, depth, blocks, partial, bank)
-                routed.append(ids)
+                blocks, partial, ids = visit(run, layer, depth, blocks, partial, bank)
+                if not serving:
+                    routed.append(ids)
             bank = [*blocks[len(prelude[0]) + 1:], partial]
             if pass_end:
                 ends[depth] = torch.stack(bank)
             if depth in depths:
-                states[depth] = (blocks, partial)
+                if serving:
+                    # The next core pass needs its bank, not the coda outputs.
+                    # Finish the planes now without retaining this full sequence state.
+                    for layer in range(core.stop, layers):
+                        blocks, partial, _ = visit_coda(layer, depth, blocks, partial)
+                else:
+                    states[depth] = (blocks, partial)
+        if serving:
+            hidden = self.readout_hidden(blocks, partial)
+            tap(final, hidden)
+            if cache is not None:
+                cache.length += tokens.numel()
+            return hidden, features
+
         for layer in core:
             release(layer)
         coda_routed = {depth: [] for depth in depths}
@@ -683,9 +733,7 @@ class NativeInkling2:
                 blocks, partial = states[depth]
                 if layer in coda_taps:
                     coda_features[depth][layer] = partial
-                if depth == passes:
-                    tap(layer + (passes - 1) * len(core), partial)
-                blocks, partial, ids = self._layer(run, layer, depth, blocks, partial, None)
+                blocks, partial, ids = visit_coda(layer, depth, blocks, partial)
                 states[depth] = (blocks, partial)
                 coda_routed[depth].append(ids)
             release(layer)
@@ -696,7 +744,9 @@ class NativeInkling2:
             experts = torch.stack(coda_routed[depth]) if coda_routed[depth] else routed[0].new_empty(
                 (0, *routed[0].shape))
             logits = self.readout_logits(hidden) if return_logits else None
-            argmax = self.readout_argmax(hidden) if logits is None else logits.argmax(-1)
+            argmax = None
+            if return_argmax:
+                argmax = self.readout_argmax(hidden) if logits is None else logits.argmax(-1)
             readouts[depth] = Inkling2Readout(hidden, argmax, logits, experts, coda_features[depth])
         if passes in depths:
             tap(final, readouts[passes].hidden)

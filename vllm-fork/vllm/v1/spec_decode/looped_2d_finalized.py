@@ -44,6 +44,7 @@ class _TreeSpan:
     node_id: int
     loop: int
     hidden: torch.Tensor
+    features: torch.Tensor | None = None
 
 
 @dataclass(eq=False)
@@ -95,7 +96,7 @@ def _normalized(weights, fallback):
 class DraftEvent:
     head: FinalizedNode
     parent_position: int
-    parent_features: torch.Tensor
+    parent_features: torch.Tensor | None
     depth: int
     cause: str
 
@@ -127,28 +128,25 @@ class FinalizedTreeExecutor:
         stage2_gate="argmax",
         top_p=1.0,
         proposal_top_p=None,
-        draft_confidence=None,
-        frozen_suffix=True,
         nucleus_width=None,
         prefetch=False,
+        keep_per_call=True,
+        shared_target_nucleus=False,
     ):
         if stage not in ("stage1", "stage2a", "stage2b"):
             raise ValueError("Unknown finalized stage")
         if nucleus_width is not None and (type(nucleus_width) is not int or nucleus_width < 1):
             raise ValueError("nucleus_width is a positive number of tokens")
-        # None reads the top-p cut of a target row from vLLM's sort of the vocabulary; a number reads
-        # it from that many most probable tokens of the row (_nucleus).
+        # A width enables bounded proposal cuts or the shared Inkling AR / verifier sampler.
+        if shared_target_nucleus and nucleus_width is None:
+            raise ValueError("The shared target sampler requires a nucleus width")
         self.nucleus_width = nucleus_width
+        self.shared_target_nucleus = shared_target_nucleus
         self.nucleus_calls = self.nucleus_sorts = 0
         # Sampling: False reads a probability from the GPU when a review asks for it. True reads, with
         # the readout of a call and in one transfer, what its reviews will ask for (_prefetch); the
         # draws then use the generator in another order, so a seed gives other tokens of the same law.
         self.prefetch = bool(prefetch)
-        if not frozen_suffix and (stage != "stage1" or temperature > 0):
-            raise ValueError("Only greedy Stage 1 can drop the suffix its review rejects")
-        # A suffix rejected at the d1 review stays in flight as a frozen candidate for the last loop
-        # (and for Stage 2's promotion). False drops it at the review: its rows leave the later calls.
-        self.frozen_suffix = bool(frozen_suffix)
         if temperature < 0:
             raise ValueError("Temperature must be nonnegative")
         proposal_top_p = top_p if proposal_top_p is None else proposal_top_p
@@ -158,11 +156,6 @@ class FinalizedTreeExecutor:
             raise ValueError("top_p applies only when sampling")
         if stage2_gate != "argmax" and not 0 <= float(stage2_gate) < 1:
             raise ValueError("stage2_gate is 'argmax' or a threshold in [0, 1)")
-        if draft_confidence is not None and not 0 <= float(draft_confidence) <= 1:
-            raise ValueError("draft_confidence is a probability")
-        # DSpark's static confidence threshold: a drafted block ends before its first slot whose
-        # predicted acceptance is below it. None keeps every drafted slot.
-        self.draft_confidence = None if draft_confidence is None else float(draft_confidence)
         self.stage2_gate = stage2_gate
         self.temperature = float(temperature)
         self.top_p = float(top_p)
@@ -178,10 +171,12 @@ class FinalizedTreeExecutor:
         self.runner, self.drafter = runner, drafter
         self.k, self.stage, self.d1, self.d2 = k, stage, d1, d2
         self.record_trace = record_trace
+        self.keep_per_call = keep_per_call
         self._probability_buffers = {}
         if drafter is not None and getattr(drafter, "input_format", None) != "loop-context":
             raise ValueError("The drafter must use the loop-context input format")
         self.loop_context = drafter is not None
+        self._stream_features = getattr(drafter, "accepts_incremental_features", False) is True
         depths = {d1} if stage == "stage1" else {d1, d2}
         self.context_depths = depths - {runner.R} if self.loop_context else set()
         self.readout_depths = frozenset(depths | {runner.R})
@@ -344,10 +339,7 @@ class FinalizedTreeExecutor:
             if child.parent is not parent or child.depth < depth:
                 raise RuntimeError("Block suffix lost ancestry or its review readout")
             if parent.readouts[depth] != child.token:
-                if self.frozen_suffix:
-                    self._freeze(suffix[index:])
-                else:
-                    self._drop(self._descendants(child))
+                self._freeze(suffix[index:])
                 self._new_anchor(parent, depth, f"{cause}_reject")
                 return passed
             child.growing = True
@@ -488,9 +480,22 @@ class FinalizedTreeExecutor:
 
     def _commit(self, accepted):
         """Commit the verified path; its loop-R features extend the drafter prefix."""
-        start = accepted[0].position
-        features = self.prefix_features[start : start + len(accepted)]
         node_ids = [n.node_id for n in accepted]
+        if self.prefix_features is None:
+            self.runner.commit(node_ids)
+            return
+        start = accepted[0].position
+        if self._stream_features:
+            start -= self._feature_start
+            needed = start + len(accepted)
+            if needed > len(self.prefix_features):
+                # Several commits can accumulate before the next draft.
+                grown = self.prefix_features.new_empty(
+                    (max(needed, 2 * len(self.prefix_features)), self.prefix_features.shape[-1])
+                )
+                grown[:start].copy_(self.prefix_features[:start])
+                self.prefix_features = grown
+        features = self.prefix_features[start : start + len(accepted)]
         if self.node_state:
             self.runner.commit(node_ids, features=features)
         else:
@@ -523,9 +528,13 @@ class FinalizedTreeExecutor:
         if not self.prefetch:
             probs = self._readout_distributions(logits, depths)
         elif self._prefetch(probs := self._readout_distributions(logits, depths, True), nodes, self._short):
-            # A row holds less than top_p in its most probable tokens: the sort, and the values again.
             self.nucleus_sorts += 1
-            probs = self._sorted_distributions(logits, depths)
+            if self.shared_target_nucleus:
+                from .inkling2_sampling import finish_shortlist
+
+                probs = finish_shortlist(logits, self.temperature, self.top_p, probs, self._missing)
+            else:
+                probs = self._sorted_distributions(logits, depths)
             self._prefetch(probs, nodes)
         for i, node in enumerate(nodes):
             node.dists[node.depth] = probs[i]
@@ -591,72 +600,84 @@ class FinalizedTreeExecutor:
     def _distribution(self, logits, top_p):
         """Readout law: temperature, then vLLM's top-p mask, then softmax.
 
-        vLLM AR samples one row per step through the PyTorch sort path of
-        apply_top_k_top_p; target rows (the first token and every loop-R readout)
-        use that same path here with top_p (not the Triton kernel vLLM picks for
-        eight or more rows), so p_R is AR's law. Shallow readouts only propose,
-        so any proposal_top_p stays lossless; 1 skips their vocabulary sort.
+        Variable-loop Inkling shares a row-local shortlist between AR and 2DSD.
+        Other target rows use the ascending vocabulary sort and inclusive FP32 cutoff
+        of vLLM's PyTorch sampler. Near the cutoff, PyTorch's cumulative sum
+        can round differently for one row and a batch of identical rows. The
+        verifier uses the target distribution computed for the current readout.
+        Shallow rows use proposal_top_p. A value of 1 skips their sort.
         """
+        if self.shared_target_nucleus and top_p < 1:
+            from .inkling2_sampling import finish_shortlist, shortlist
+
+            probs, missing = shortlist(logits, self.temperature, top_p, self.nucleus_width)
+            return finish_shortlist(logits, self.temperature, top_p, probs, missing)
         scaled = logits.float() / self.temperature
         if top_p < 1:
-            from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+            from vllm.triton_utils import HAS_TRITON
 
-            p = torch.full((len(scaled),), top_p, dtype=torch.float32, device=scaled.device)
-            scaled = apply_top_k_top_p_pytorch(scaled, None, p)
+            if HAS_TRITON and scaled.is_cuda and scaled.is_contiguous() and scaled.numel():
+                from .looped_sampling import canonical_nucleus_logits
+
+                scaled = canonical_nucleus_logits(scaled, top_p)
+            else:
+                from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+
+                p = torch.full((len(scaled),), top_p, dtype=torch.float32, device=scaled.device)
+                scaled = apply_top_k_top_p_pytorch(scaled, None, p)
         return torch.softmax(scaled, dim=-1)
 
-    def _nucleus(self, probs, rows, defer=False):
-        """The top-p cut of ``_distribution`` on rows of probabilities (all rows if ``rows`` is None),
-        in place and without a sort of the vocabulary.
+    def _nucleus(self, probs, defer=False):
+        """Truncate shallow proposals in place when their top tokens determine the cutoff.
 
-        vLLM's rule keeps a token while the mass ranked above it is below top_p. The ``nucleus_width``
-        most probable tokens of a row, in order, decide that for every token when they hold top_p
-        between them; the row is then those of them that stay, renormalized. Returns False, with
-        ``probs`` as it was, when a row holds less than top_p in them: the caller sorts every target
-        row of the call.
-
-        It is the sort's cut wherever the two were compared, not by construction. Tokens of equal
-        probability on the two sides of the cut are kept in topk's order here and in sort's order
-        there, and the two add the masses in another order, so a row whose mass meets top_p within
-        rounding can be cut one token apart. FP32 logits of a 200,058-token vocabulary showed neither.
-
-        ``defer`` cuts the rows without waiting for the GPU and returns that test as a tensor: when it
-        is set the rows are not distributions, and the caller sorts.
+        Ambiguous ties, near-cutoff masses and rows with insufficient mass fall back to the
+        vocabulary sort. The proposal actually stored on the node is used for acceptance and
+        residual sampling. Final-depth rows take the canonical sort in _readout_distributions.
+        With prefetch, defer the fallback flag to the same transfer as the review values.
         """
-        sub = probs if rows is None else probs.index_select(0, rows)
-        values, ids = sub.topk(min(self.nucleus_width, sub.shape[-1]), dim=-1)
+        width = min(self.nucleus_width, probs.shape[-1])
+        # The next value detects a tie even when the last selected token is the width boundary.
+        ranked, ids = probs.topk(min(width + 1, probs.shape[-1]), dim=-1)
+        values = ranked[:, :width]
+        ids = ids[:, :width]
         mass = values.cumsum(-1)
-        short = (mass[:, -1] < self.top_p).any()
+        incomplete = mass[:, -1:] < self.top_p
+        last = (mass < self.top_p).sum(-1, keepdim=True).clamp_max_(width - 1)
+        following = (last + 1).clamp_max_(ranked.shape[1] - 1)
+        tied = (last != following) & (ranked.gather(1, last) == ranked.gather(1, following))
+        # The alternate reduction can include a different ID even with distinct logits.
+        near = (mass - self.top_p).abs().amin(-1, keepdim=True) <= 8 * torch.finfo(mass.dtype).eps
+        short = (incomplete | tied | near).any()
         if not defer and bool(short):
             return False
         values[:, 1:].masked_fill_(mass[:, :-1] >= self.top_p, 0)
         values /= values.sum(-1, keepdim=True)
-        if rows is None:
-            probs.zero_().scatter_(1, ids, values)
-        else:
-            probs.index_fill_(0, rows, 0)
-            flat = rows.unsqueeze(1) * probs.shape[-1] + ids
-            probs.view(-1).scatter_(0, flat.view(-1), values.view(-1))
+        probs.zero_().scatter_(1, ids, values)
         return short if defer else True
 
     def _readout_distributions(self, logits, depths, defer=False):
         """Target law for loop-R rows, proposal law for shallower rows. With ``defer`` a cut from the
         most probable tokens leaves its test in ``_short`` (_nucleus) for the caller to read."""
-        R = self.runner.R
-        target = [i for i, d in enumerate(depths) if d == R]
-        # Every row takes top_p: proposals cut like the target, or a call of target rows only.
-        every = self.proposal_top_p == self.top_p or len(target) == len(depths)
         self._short = None
-        if self.nucleus_width and self.top_p < 1 and (
-            every or (target and self.proposal_top_p == 1)
-        ):
+        if self.shared_target_nucleus:
+            if defer and self.top_p < 1 and self.top_p == self.proposal_top_p:
+                from .inkling2_sampling import shortlist
+
+                self.nucleus_calls += 1
+                probs, self._missing = shortlist(logits, self.temperature, self.top_p, self.nucleus_width)
+                self._short = self._missing.any()
+                return probs
+            return self._sorted_distributions(logits, depths)
+        # The verifier must use AR's vocabulary order. Even without ties, FP32 softmax and
+        # cumulative sums in a different order can put a different token at the boundary.
+        if (self.nucleus_width and self.top_p < 1 and self.proposal_top_p == self.top_p
+                and self.runner.R not in depths):
             probs = torch.softmax(logits.float() / self.temperature, dim=-1)
-            rows = None if every else _token_ids_tensor(target, logits.device)
             self.nucleus_calls += 1
             if defer:
-                self._short = self._nucleus(probs, rows, defer=True)
+                self._short = self._nucleus(probs, defer=True)
                 return probs
-            if self._nucleus(probs, rows):
+            if self._nucleus(probs):
                 return probs
             self.nucleus_sorts += 1
         return self._sorted_distributions(logits, depths)
@@ -1095,23 +1116,18 @@ class FinalizedTreeExecutor:
             sizes = [r.token_ids.numel() for r in results]
             if any(n != r["k"] - 1 for n, r in zip(sizes, requests)):
                 raise RuntimeError("Drafter returned an invalid block width")
+            if self._stream_features:
+                if self._feature_start == 0:
+                    # The first draft projected the prompt. Reuse a small buffer for new commits.
+                    self.prefix_features = self.prefix_features.new_empty(
+                        (self.k, self.prefix_features.shape[-1])
+                    )
+                self._feature_start = self.runner.prefix_length
             token_ids = (
                 results[0].token_ids if len(results) == 1
                 else torch.cat([r.token_ids for r in results])
             )
             tokens = token_ids.tolist()
-            if self.draft_confidence:
-                if any(r.confidence is None for r in results):
-                    raise RuntimeError("draft_confidence needs a drafter with a confidence head")
-                low = (torch.cat([r.confidence for r in results]) < self.draft_confidence).tolist()
-                kept, offset = [], 0
-                for size in sizes:
-                    block = low[offset : offset + size]
-                    keep = block.index(True) if True in block else size
-                    kept.append(tokens[offset : offset + keep])
-                    offset += size
-                self.stats["draft_slots_cut"] += sum(sizes) - sum(len(x) for x in kept)
-                tokens, sizes = [t for block in kept for t in block], [len(x) for x in kept]
             offset = 0
             for head, size in zip(plans, sizes):
                 parent = head
@@ -1149,13 +1165,16 @@ class FinalizedTreeExecutor:
                 if any(event.depth not in n.loop_features for n in path):
                     raise RuntimeError("Loop-context span lost a loop feature")
                 span = torch.stack([n.loop_features[event.depth] for n in path])
-        return dict(
+        request = dict(
             prefix_features=self.prefix_features,
             prefix_len=prefix_len,
             span_features=span,
             head=event.head.token,
             k=width,
         )
+        if self._stream_features:
+            request["prefix_feature_start"] = self._feature_start
+        return request
 
     def _advance_spans(self, active):
         """One target call through per-node hidden states and results. Returns the
@@ -1170,7 +1189,7 @@ class FinalizedTreeExecutor:
         )
         for node, hidden in zip(fresh, embeddings):
             node.hidden = hidden
-        spans = [_TreeSpan(n.node_id, n.depth, n.hidden) for n in active]
+        spans = [_TreeSpan(n.node_id, n.depth, n.hidden, n.features) for n in active]
         if self.fused_readout:
             results, logits, readout_ids = self.runner.advance_readout(spans)
         else:
@@ -1205,6 +1224,13 @@ class FinalizedTreeExecutor:
             or len(prompt_ids) + max_new > self.runner.max_len
         ):
             raise ValueError("Invalid prompt or generation capacity")
+        try:
+            return self._generate(prompt_ids, max_new, eos_token_ids, seed)
+        finally:
+            self._reset_candidates()
+            self.prefix_features = None
+
+    def _generate(self, prompt_ids, max_new, eos_token_ids, seed):
         if self.sampling:
             seed = 0 if seed is None else int(seed)
             self.generator = torch.Generator(device=self.runner.device)
@@ -1240,7 +1266,6 @@ class FinalizedTreeExecutor:
             drafter_batches=0,
             drafter_calls=0,
             draft_slots=0,
-            draft_slots_cut=0,
             target_readout_calls=0,
             target_readout_rows=0,
             drafter_readout_rows=0,
@@ -1254,8 +1279,9 @@ class FinalizedTreeExecutor:
             loop_cells={str(d): 0 for d in range(1, self.runner.R + 1)},
             commit_sources={name: 0 for name in ("main", "frozen", "fork", "bonus")},
             commit_origins={},
-            per_call=[],
         )
+        if self.keep_per_call:
+            self.stats["per_call"] = []
         self.trace = []
         self.sampling_check = []
         self.nucleus_calls = self.nucleus_sorts = 0
@@ -1268,25 +1294,29 @@ class FinalizedTreeExecutor:
         else:
             first = int(logits.argmax(-1).item())
         self.prefix_tokens = list(prompt_ids)
-        self.prefix_features = torch.empty(
-            (self.runner.max_len, pref.features.shape[-1]),
-            device=pref.features.device,
-            dtype=pref.features.dtype,
-        )
-        self.prefix_features[: len(prompt_ids)].copy_(pref.features)
+        stopped = first in self.eos or max_new == 1
+        self.prefix_features = None
+        self._feature_start = 0
+        if not stopped and pref.features is not None:
+            # Committed positions cannot pass this request's prompt and output budget.
+            if self._stream_features:
+                self.prefix_features = pref.features
+            else:
+                self.prefix_features = pref.features.new_empty((self.output_limit, pref.features.shape[-1]))
+                self.prefix_features[: len(prompt_ids)].copy_(pref.features)
+        del pref, logits
         self.output = [first]
         self.cursor = self._child(
             None, first, origin="initial", proposal_depth=self.runner.R
         )
         _sync(self.runner.device)
         prefill_done = time.perf_counter()
-        stopped = first in self.eos or max_new == 1
         if not stopped:
             self.events.append(
                 DraftEvent(
                     self.cursor,
                     len(prompt_ids) - 1,
-                    pref.features[-1],
+                    self.prefix_features[len(prompt_ids) - 1] if self.prefix_features is not None else None,
                     self.runner.R,
                     "initial",
                 )
@@ -1362,21 +1392,21 @@ class FinalizedTreeExecutor:
                     self._stage2(active)
                     self._stage1()
                     self._draft_events()
-            growing = sum([n.growing for n in self.nodes.values()])
-            stats["per_call"].append(
-                dict(
-                    cells=cells,
-                    commits=len(self.output) - before,
-                    live_nodes=len(self.nodes),
-                    growing_nodes=growing,
-                    frozen_nodes=len(self.nodes) - growing,
+            if self.keep_per_call:
+                growing = sum(n.growing for n in self.nodes.values())
+                stats["per_call"].append(
+                    dict(
+                        cells=cells,
+                        commits=len(self.output) - before,
+                        live_nodes=len(self.nodes),
+                        growing_nodes=growing,
+                        frozen_nodes=len(self.nodes) - growing,
+                    )
                 )
-            )
         _sync(self.runner.device)
         finished = time.perf_counter()
         if self.sampling and self.nucleus_width and self.top_p < 1:
-            # Calls whose target rows were cut from their most probable tokens, and those of them
-            # that went to the sort of the vocabulary.
+            # Shortlist attempts on proposal-only calls, and those that needed a vocabulary sort.
             self.stats.update(nucleus_calls=self.nucleus_calls, nucleus_sorts=self.nucleus_sorts)
         self.stats["S_count"] = (
             self.runner.R * (len(self.output) - 1) / max(self.stats["calls"], 1)
@@ -1399,7 +1429,6 @@ class FinalizedTreeExecutor:
                 zip(("token_probability", "more_probable_mass", "sum_squares", "tv_d1", "tv_d2"),
                     zip(*rows))
             ) if rows else {}
-        self._reset_candidates()
         return result
 
 
@@ -1430,6 +1459,8 @@ def run_ouro_finalized(
     top_p=1.0,
     proposal_top_p=None,
     compact_shared_prefix=True,
+    resources=None,
+    keep_per_call=True,
 ):
     """Worker-side 2DSD generation for Ouro targets (batch size one).
 
@@ -1450,6 +1481,7 @@ def run_ouro_finalized(
 
     from vllm.model_executor.models.looped_kv import check_tree_window
     from vllm.model_executor.models.ouro_finalized import NativeOuroFinalizedRunner
+    from vllm.v1.spec_decode.looped_worker_resources import WorkerResources
     from vllm.v1.spec_decode.looped_dflash_context import (
         ContextDFlashAdapter,
         drafting_grid,
@@ -1471,7 +1503,9 @@ def run_ouro_finalized(
     model_config = worker.model_runner.get_model().config
     kv_policy = getattr(model_config, "loopedtf_kv_policy", None) or "full"
     check_tree_window(model_config, k)
-    runner = NativeOuroFinalizedRunner(
+    resources = resources if resources is not None else WorkerResources()
+    runner = resources.get(
+        "runner", NativeOuroFinalizedRunner,
         worker.model_runner.get_model(),
         max_model_len,
         max_nodes=initial_capacity,
@@ -1485,7 +1519,8 @@ def run_ouro_finalized(
     adapter = (
         None
         if k == 1
-        else ContextDFlashAdapter.from_export(
+        else resources.get(
+            "drafter", ContextDFlashAdapter.from_export,
             drafter_export,
             embed=runner.embed,
             lm_head=runner.logits,
@@ -1495,12 +1530,14 @@ def run_ouro_finalized(
             use_cuda_graph=(use_cuda_graph if context_cuda_graph is None
                             else use_cuda_graph and context_cuda_graph),
             batched_graph_min_calls=context_graph_min_calls,
+            ordinary_dflash_grid=context_graph_grid,
         )
     )
     executor = FinalizedTreeExecutor(
         runner, adapter, k, stage, d1, d2, record_trace, temperature=temperature,
         record_sampling_check=record_sampling_check, stage2_gate=stage2_gate, top_p=top_p,
         proposal_top_p=proposal_top_p,
+        keep_per_call=keep_per_call,
     )
 
     def generate(request):
@@ -1512,12 +1549,12 @@ def run_ouro_finalized(
         )
 
     try:
-        prewarm = runner.prewarm_graphs(
+        prewarm = resources.prewarm("target_graphs", runner.prewarm_graphs,
             min(initial_capacity, 16) if prewarm_tree_graphs else 0
         )
-        prewarm["scope"] = "once_per_rpc_before_measured_requests"
         drafter_prewarm = (
-            adapter.prewarm_grid(k, *drafting_grid(runner.R, k))
+            resources.prewarm("draft_graphs", adapter.prewarm_grid, k,
+                              *drafting_grid(runner.R, k, full_depth_only=d1 == runner.R))
             # The padded grid reads the masks after the anchor; a DSpark drafter
             # whose anchor slot predicts drafts on the layout path.
             if context_graph_grid and adapter is not None and adapter.first_slot == 1

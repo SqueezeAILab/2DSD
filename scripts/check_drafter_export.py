@@ -16,8 +16,8 @@ outputs. This script compares the two sides directly, on the real target and hel
       [--target original] [--target-path CHECKPOINT] [--docs 8] [--stride 96] [--experts packed]
 
 It prints, per anchor depth, the share of drafted tokens that are the same on both sides (all slots and the
-first slot) and, for a DSpark export, the mean absolute difference of the confidences. A DSpark token
-depends on the token drafted before it, so one differing token changes the rest of its block: the first
+first slot) and, for a DSpark export, the mean absolute difference of the confidences. A DSpark or DFlash-2
+token depends on the token drafted before it, so one differing token changes the rest of its block: the first
 slot is the clean measure, and for its disagreements the logit gap tells a near-tie from another model.
 Exit status 1 when the first slot agrees less often than --min-agreement (default 0.98: BF16 sums in
 another order flip a near-tie now and then; a wrong head, scale or slot layout is far below). The target
@@ -53,8 +53,12 @@ def training_module(export, target, device):
         raise ValueError("the left-to-right reference covers the first-order (vanilla) Markov head")
     heads = dspark and {"vocab": target.lm_head.weight.shape[0], "rank": dspark["markov_rank"],
                         "type": dspark["markov_head_type"]}
+    two = info.get("dflash2")
+    two = two and {"vocab": target.lm_head.weight.shape[0], "slots": two["block_rows"],
+                   "selector_rank": two["selector_rank"], "selector_top_k": two["selector_top_k"],
+                   "conv_kernel": two["conv_kernel_size"], "conv_group": two["conv_group_size"]}
     module = DepthDFlash(drafter_config(config["num_hidden_layers"], target.model.config),
-                         len(info["feature_layers_per_loop"]), heads=heads or None)
+                         len(info["feature_layers_per_loop"]), heads=heads or None, dflash2=two or None)
     state = {name: value.float() for name, value in load_file(export / "model.safetensors").items()
              if name != "lm_head.weight"}
     mask = export / "mask_embedding.pt"
@@ -72,7 +76,7 @@ def training_module(export, target, device):
 def training_drafts(module, target, p, b, R, K, anchor_predicts):
     """Tokens [NB, K - 1] and confidences (DSpark) the training module drafts for blocks b, decided left to
     right from the given token, in the arithmetic of the training forward; and its logits of the first
-    drafted token [NB, V]."""
+    drafted token [NB, V] (for DFlash-2 the selector's, -inf outside the slot's candidates)."""
     import torch
 
     from training.drafter.blocks import build_context_inputs, build_context_mask
@@ -85,11 +89,24 @@ def training_drafts(module, target, p, b, R, K, anchor_predicts):
     with torch.autocast("cuda", dtype=torch.bfloat16):
         hidden = module(p.feats.reshape(-1, p.feats.shape[-1])[None], target.embed(inp["q_tok"])[None],
                         inp["q_is_mask"], position_ids, mask)[0][inp["q_index"]]  # [NB, K - 1, H]
-        if module.markov_head is None:
+        if module.candidate_selector is not None:
+            raw = target.lm_head(hidden)  # before any cap: what the selector corrects
+        elif module.markov_head is None:
             logits = target.lm_head(hidden)
             logits = softcap(logits, cap) if cap else logits.float()
             return logits.argmax(-1), None, logits[:, 0]
-        previous = p.input_ids[(b.a + 1).clamp(max=p.input_ids.numel() - 1)]  # the given token
+    previous = p.input_ids[(b.a + 1).clamp(max=p.input_ids.numel() - 1)]  # the given token
+    if module.candidate_selector is not None:  # in FP32, outside the autocast, as the training forward
+        tokens, first = [], None
+        for slot in range(hidden.shape[1]):
+            ids, scores = module.candidate_selector.select(raw[:, slot].float(), hidden[:, slot].float(), previous)
+            scores = softcap(scores, cap) if cap else scores
+            if first is None:
+                first = torch.full_like(raw[:, 0].float(), float("-inf")).scatter_(1, ids, scores)
+            previous = ids.gather(1, scores.argmax(-1, keepdim=True))[:, 0]
+            tokens.append(previous)
+        return torch.stack(tokens, 1), None, first
+    with torch.autocast("cuda", dtype=torch.bfloat16):
         tokens, confidences, first = [], [], None
         for slot in range(hidden.shape[1]):
             logits, confidence = module.head_outputs(hidden[:, slot:slot + 1], previous[:, None], target.lm_head)
@@ -143,7 +160,7 @@ def main(argv=None):
     block = K + anchor_predicts  # the given token and the drafted ones
     head = target.lm_head
     cap = getattr(head, "softcap", None)
-    if cap and not info.get("dspark"):  # the workers hand a DFlash drafter the capped head
+    if cap and not (info.get("dspark") or info.get("dflash2")):  # the workers hand a DFlash drafter the capped head
         from training.drafter.model import softcap
 
         head = lambda hidden: softcap(target.lm_head(hidden), cap)
@@ -158,7 +175,8 @@ def main(argv=None):
                  for members in pack(docs, args.seq_len, None)]
         from vllm.v1.spec_decode.looped_dflash_context import ContextDFlashAdapter
 
-        # The head of the run-time path: as the workers pass it (before the softcap for a DSpark export).
+        # The head of the run-time path: as the workers pass it (before the softcap for a DSpark or DFlash-2
+        # export).
         adapter = ContextDFlashAdapter.from_export(args.drafter, embed=target.embed, lm_head=head,
                                                    max_len=args.seq_len, device=device, dtype=torch.bfloat16,
                                                    use_cuda_graph=False)
@@ -197,7 +215,7 @@ def main(argv=None):
                             entry["confidence"] += float((draft.confidence.to(device).float()
                                                           - want_confidence[row, :got.numel()]).abs().mean())
     result = {"model": args.model, "target": args.target, "drafter": str(args.drafter), "block_size": K,
-              "dspark": bool(info.get("dspark")), "docs": len(docs),
+              "dspark": bool(info.get("dspark")), "dflash2": bool(info.get("dflash2")), "docs": len(docs),
               "depths": {str(d): {"blocks": e["blocks"], "agreement": e["same"] / max(e["slots"], 1),
                                   "first_slot_agreement": e["first"] / max(e["blocks"], 1),
                                   "confidence_abs_difference": e["confidence"] / max(e["blocks"], 1)}

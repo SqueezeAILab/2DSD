@@ -21,11 +21,12 @@ from .ouro_tree import TreeSpan
 __all__ = ["NativeNanbeige2DRunner", "NativeNanbeigeTreeRunner", "TreeSpan"]
 
 
-def _nanbeige_layers(owner, prefix, inputs) -> LoopResult:
+def _nanbeige_layers(owner, prefix, inputs, *, collect_features=True) -> LoopResult:
     hidden = inputs.hidden.clone()
     residual = None
+    taps = prefix._feature_slots if collect_features else {}
     features = torch.empty(
-        hidden.shape[0], prefix.nf * prefix.H,
+        hidden.shape[0], prefix.nf * prefix.H if taps else 0,
         device=prefix.device, dtype=prefix.dtype,
     )
     for idx, layer in enumerate(prefix.layers):
@@ -41,11 +42,10 @@ def _nanbeige_layers(owner, prefix, inputs) -> LoopResult:
             q = attn.q_layernorm(q.reshape(-1, attn.num_heads, attn.head_dim))
             k = attn.k_layernorm(k.reshape(-1, attn.num_kv_heads, attn.head_dim))
             q, k = q.reshape(-1, attn.q_size), k.reshape(-1, attn.kv_size)
-        q, k = prefix._apply_rope(attn.rotary_emb, inputs.positions, q, k)
-        hidden, _ = attn.o_proj(owner._attention(idx, q, k, v, inputs))
+        hidden, _ = attn.o_proj(owner._rope_attention(idx, attn, q, k, v, inputs))
         hidden, residual = layer.post_attention_layernorm(hidden, residual)
         hidden = layer.mlp(hidden)
-        slot = prefix._feature_slots.get(idx)
+        slot = taps.get(idx)
         if slot is not None:
             features[:, slot * prefix.H : (slot + 1) * prefix.H] = hidden + residual
     hidden, _ = prefix.backbone.norm(hidden, residual)
@@ -92,7 +92,7 @@ class NativeNanbeige2DRunner(NativeOuro2DRunner):
             raise ValueError("Shared-last requires a positive integer window")
 
     def _forward_layers(self, inputs) -> LoopResult:
-        return _nanbeige_layers(self, self, inputs)
+        return _nanbeige_layers(self, self, inputs, collect_features=inputs.collect_features)
 
     def advance(self, spans):
         if self.shared_prefill and any(span.start != 0 for span in spans):
@@ -114,3 +114,53 @@ class NativeNanbeigeTreeRunner(NativeOuroFinalizedRunner):
 
     def _forward_layers(self, inputs) -> LoopResult:
         return _nanbeige_layers(self, self.prefix, inputs)
+
+
+class _UnrolledFeatureTaps:
+    """Assemble the upstream Nanbeige taps taken immediately before logical layer k + 1."""
+
+    def __init__(self, visits, layers, loops):
+        if not visits or any(type(i) is not int or not 0 <= i < layers * loops - 1 for i in visits):
+            raise ValueError("Nanbeige tap indices must precede an executable unrolled layer")
+        if list(visits) != sorted(set(visits)):
+            raise ValueError("Nanbeige tap indices must be distinct and ordered")
+        self.layers = sorted({i % layers for i in visits if i % layers != layers - 1})
+        self.columns = [(i // layers, self.layers.index(i % layers) if i % layers != layers - 1 else None)
+                        for i in visits]
+
+    def combine(self, loop, previous, current):
+        """Use the most recent visit for a trained pass the node has not yet reached."""
+        hidden, features = current.hidden, current.features
+        width = hidden.shape[-1]
+        if previous is not None:
+            previous = previous.reshape(*hidden.shape[:-1], -1)
+        columns = []
+        for column, (trained_loop, physical) in enumerate(self.columns):
+            if trained_loop < loop:
+                if previous is None:
+                    raise ValueError("A deeper Nanbeige span needs the node's preceding features")
+                columns.append(previous[..., column * width:(column + 1) * width])
+            elif physical is None:
+                # The start of the next pass sees the normalized loop output.
+                columns.append(hidden)
+            else:
+                columns.append(features[..., physical * width:(physical + 1) * width])
+        return torch.cat(columns, dim=-1)
+
+
+class NativeNanbeigeVisitRunner(NativeNanbeigeTreeRunner):
+    """Preserve the checkpoint's earlier pass features across each speculative node's visits."""
+
+    def __init__(self, model, max_len, *, visits, num_target_layers, **kwargs):
+        layers, loops = model.config.num_hidden_layers, model.config.num_loops
+        if layers * loops != num_target_layers:
+            raise ValueError("Native DSpark unrolled layer count disagrees with the Nanbeige target")
+        self.taps = _UnrolledFeatureTaps(visits, layers, loops)
+        super().__init__(model, max_len, feat_layers=self.taps.layers, **kwargs)
+        self.prefix.combine_loop_features = self.taps.combine
+
+    def advance(self, spans):
+        results = super().advance(spans)
+        return [LoopResult(result.hidden, self.taps.combine(
+            span.loop, getattr(span, "features", None), result))
+                for result, span in zip(results, spans)]

@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import io
 import json
 import re
 import subprocess
@@ -76,16 +77,32 @@ def queue_dir(out):
     return Path(out) / "queue"
 
 
+def iter_rows(path):
+    """Yield complete raw records, including those after a crashed writer's partial record."""
+    path = Path(path)
+    if path.exists():
+        with path.open("rb") as source:
+            for line in source:
+                try:
+                    yield json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+
+
 def read_rows(path):
-    """Rows of a JSONL file that clients append to; a partial last line is skipped."""
-    rows = []
-    if Path(path).exists():
-        for line in Path(path).read_text().splitlines():
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return rows
+    return list(iter_rows(path))
+
+
+@contextmanager
+def open_trace_sink(path):
+    """Append under the worker's existing exclusive lease. Preserve a completed unterminated row."""
+    with Path(path).open("ab+") as raw:
+        if raw.tell():
+            raw.seek(-1, 2)
+            if raw.read(1) != b"\n":
+                raw.write(b"\n")
+        with io.TextIOWrapper(raw, encoding="utf-8") as sink:
+            yield sink
 
 
 def claim(queue, pending, count):
@@ -94,7 +111,9 @@ def claim(queue, pending, count):
         state = json.loads((queue / "state.json").read_text())
         start = state["next"]
         state["next"] = min(len(pending), start + count)
-        (queue / "state.json").write_text(json.dumps(state))
+        tmp = queue / "state.json.tmp"
+        tmp.write_text(json.dumps(state))
+        tmp.replace(queue / "state.json")
     return pending[start:state["next"]]
 
 
@@ -133,8 +152,10 @@ def finished_ids(ids, reason, eos):
     return [*ids, eos[0]], True
 
 
-async def stream_one(session, server, body, eos):
-    """One request: (output IDs, finish reason, loop onset or None, generated tokens, EOS added)."""
+async def stream_one(session, server, body, eos, loop_stop=True):
+    """One request: (output IDs, finish reason, loop onset or None, generated tokens, EOS added).
+
+    Without `loop_stop` the response runs to EOS or to its budget (speculators regenerates responses so)."""
     watch, reason = LoopWatch(), None
     async with session.post(f"{server}/v1/completions", json=body) as response:
         if response.status != 200:
@@ -152,9 +173,12 @@ async def stream_one(session, server, body, eos):
             if not chunk.get("choices"):
                 continue
             choice = chunk["choices"][0]
-            onset = watch.extend(choice.get("token_ids") or [])
-            if onset is not None:  # also in the final delta, as in training.drafter.traces
-                return watch.ids[:onset], "loop", onset, len(watch.ids), False
+            if not loop_stop:
+                watch.ids.extend(choice.get("token_ids") or [])
+            else:
+                onset = watch.extend(choice.get("token_ids") or [])
+                if onset is not None:  # also in the final delta, as in training.drafter.traces
+                    return watch.ids[:onset], "loop", onset, len(watch.ids), False
             if choice.get("finish_reason"):
                 reason = choice["finish_reason"]
     if reason is None:
@@ -185,6 +209,7 @@ async def serve(out, server, concurrency, refill):
     queue, tag = queue_dir(out), server_tag(server)
     settings = json.loads((queue / "init.json").read_text())["settings"]
     model, budget, eos = settings["model"], settings["budget"], settings["eos_token_ids"]
+    loop_stop = settings.get("loop_stop", True)  # false: a queue built with --no-loop-stop
     raw = Path(out) / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     (queue / "workers").mkdir(exist_ok=True)
@@ -213,13 +238,13 @@ async def serve(out, server, concurrency, refill):
             started = last = time.monotonic()
             counts = {"finished": 0, "loop_stopped": 0, "tokens": 0, "retries": 0, "eos_added": 0}
 
-            with (raw / f"server-{tag}.jsonl").open("a") as sink:
+            with open_trace_sink(raw / f"server-{tag}.jsonl") as sink:
 
                 async def one(item):
                     body = request_body(name, item, budget, eos)
                     for attempt in range(RETRIES):
                         try:
-                            ids, reason, onset, generated, added = await stream_one(session, server, body, eos)
+                            ids, reason, onset, generated, added = await stream_one(session, server, body, eos, loop_stop)
                             break
                         except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as error:
                             if attempt == RETRIES - 1:
@@ -292,7 +317,7 @@ def status(out):
     """Progress from the queue and the raw records alone."""
     queue = queue_dir(out)
     state = json.loads((queue / "state.json").read_text())
-    rows = [r for path in (Path(out) / "raw").glob("*.jsonl") for r in read_rows(path)]
+    rows = (r for path in (Path(out) / "raw").glob("*.jsonl") for r in iter_rows(path))
     by_pool = {}
     for r in rows:
         key = r["pool"] + ("/sampled" if r.get("sampling") else "")
@@ -301,7 +326,7 @@ def status(out):
         p["length"] += r["finish_reason"] == "length"
         p["loop"] += r["finish_reason"] == "loop"
         p["tokens"] += len(r["output_ids"])
-    print(json.dumps({"claimed": state["next"], "queued": len(read_rows(queue / "pending.jsonl")),
+    print(json.dumps({"claimed": state["next"], "queued": sum(1 for _ in iter_rows(queue / "pending.jsonl")),
                       "running": running(out), "finished": by_pool}, indent=1))
 
 
@@ -319,11 +344,15 @@ def init(args):
     settings = {"model": args.model, "variant": "original", "target_path": str(Path(path).resolve()),
                 "target": args.target_name or registry.label(args.target_path or args.model, "original")
                 or f"{args.model}-original",
-                "prompts": str(args.prompts.resolve()), "budget": args.budget,
+                "prompts": str(args.prompts.resolve()) if args.prompts else None, "budget": args.budget,
                 "pools": [p for p in POOL_ORDER if p in args.pools], "sampled_fraction": args.sampled_fraction,
                 "kv_policy": NATIVE_KV, "window": None, "ouro_tokenizer": args.ouro_tokenizer,
                 "gpu_lock_dir": "", "served_model": args.served_model, "engine": "server",
                 "eos_token_ids": list(eos), "target_config_sha256": file_sha(Path(path) / "config.json")}
+    if args.regenerate:
+        settings.update(regenerate=str(args.regenerate.resolve()), loop_stop=False)
+    elif args.no_loop_stop:
+        settings["loop_stop"] = False
     traces.init(args.out, settings)
 
 
@@ -338,11 +367,16 @@ def main(argv=None):
                                                "config.json (default: those files of the registry's repository)")
         sub.add_argument("--target-name", help="target identifier recorded in every trace")
         sub.add_argument("--served-model", help="model name the servers answer to (default: --model)")
-        sub.add_argument("--prompts", type=Path, required=True,
-                         help="prompt pool directory (<pool>.jsonl, manifest.json)")
+        source = sub.add_mutually_exclusive_group(required=True)
+        source.add_argument("--prompts", type=Path, help="prompt pool directory (<pool>.jsonl, manifest.json)")
+        source.add_argument("--regenerate", type=Path, metavar="TRACES",
+                            help="regenerate only responses previously stopped for repetition; collect merges them")
         sub.add_argument("--budget", type=int, default=16384, help="prompt + output tokens; the servers' "
                                                                    "--max-model-len must be at least this")
         sub.add_argument("--sampled-fraction", type=float, default=0.25)
+        sub.add_argument("--no-loop-stop", action="store_true",
+                         help="do not stop a response at a loop onset: it runs to EOS or to the budget, as "
+                              "speculators regenerates responses (train on such traces with --keep-degenerate)")
         sub.add_argument("--pools", nargs="+", choices=POOL_ORDER, default=list(POOL_ORDER))
         sub.add_argument("--ouro-tokenizer", default="ouro-1.4b-thinking",
                          help="decodes the Ouro-rendered benchmark rows of the eval pool")

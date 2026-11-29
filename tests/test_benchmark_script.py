@@ -111,8 +111,7 @@ class FakeEngines:
                                             "kv_policy": options["kv_policy"]})
                 engines.schedules.append({name: options.get(name) for name in ("stage", "d1", "d2")})
                 engines.engine_kwargs.append({name: options[name]
-                                              for name in ("plain", "experts", "drafter_of_other_target",
-                                                           "loops", "drafter_of_other_loops", "runner",
+                                              for name in ("plain", "experts", "loops", "runner",
                                                            "tensor_cores", "drafter_cuda_graph")
                                               if name in options})
 
@@ -143,6 +142,12 @@ class FakeEngines:
 
         twodsd = types.ModuleType("vllm.v1.spec_decode.twodsd")
         twodsd.TwoDSD = TwoDSD
+        # Use the actual dependency-free arithmetic resolver with the fake GPU engines.
+        api_spec = importlib.util.spec_from_file_location(
+            "test_twodsd_api", ROOT / "vllm-fork/vllm/v1/spec_decode/twodsd.py")
+        api = importlib.util.module_from_spec(api_spec)
+        api_spec.loader.exec_module(api)
+        twodsd._config = api._config
 
         def fake_model_type(model, revision=None):
             engines.model_types.append(model)
@@ -185,6 +190,17 @@ class BenchmarkRun(unittest.TestCase):
 
 
 class Resume(BenchmarkRun):
+    def test_invalid_pending_prompt_preserves_the_journal(self):
+        rows = benchmark.read_jsonl(self.prompts)
+        rows[-1]["max_total_tokens"] = len(rows[-1]["prompt_ids"])
+        self.prompts.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.out.parent.mkdir()
+        self.out.write_bytes(b'{"interrupted"')
+        with self.assertRaises(SystemExit):
+            self.run_benchmark()
+        self.assertIn("q3", self.stderr.getvalue())
+        self.assertEqual(self.out.read_bytes(), b'{"interrupted"')
+
     def test_resume_after_a_torn_tail_reads_every_record(self):
         self.run_benchmark("--limit", "2")
         with self.out.open("a") as handle:
@@ -419,6 +435,76 @@ class RegistryNames(BenchmarkRun):
 
 
 class Inkling2(BenchmarkRun):
+    def test_nucleus_policy_follows_the_checkpoint_and_effective_cutoffs(self):
+        self.engines = FakeEngines(model_type="inkling2_loop")
+        fixed = self.root / "local-varloop-name"
+        variable = self.root / "other-checkpoint"
+        for folder, is_varloop in ((fixed, False), (variable, True)):
+            folder.mkdir()
+            (folder / "config.json").write_text(json.dumps({
+                "model_type": "inkling2_loop",
+                "text_config": {"loop_config": {"is_varloop": is_varloop, "num_passes": 3}},
+            }))
+        mini = MODELS["inkling-2-mini"]
+        var = MODELS["inkling-2-mini-varloop"]
+        pins = {(mini["repo_id"], mini["revision"]): fixed, (var["repo_id"], var["revision"]): variable,
+                (mini["repo_id"], "another-revision"): variable, ("other/repo", "fixed"): fixed}
+
+        def download(repo, filename, revision=None):
+            self.assertEqual(filename, "config.json")
+            return str(pins[(repo, revision)] / filename)
+
+        self.engines.modules["huggingface_hub"] = SimpleNamespace(hf_hub_download=download)
+        field = "inkling_nucleus_policy"
+        old = "canonical_final_loop_bounded_proposals_v1"
+        new = "row_local_top256_full_fallback_v1"
+        incompatible = {None: (), old: (None,), new: (None, old)}
+        proposal = ("--proposal-top-p", ".9")
+        for i, (model, method, temp, p, extra, expected) in enumerate((
+            ("inkling-2-mini", "2dsd", .6, .95, (), old),
+            ("inkling-2-mini", "ar", .6, .95, (), old),
+            ("inkling-2-mini-varloop", "ar", .6, .95, (), new),
+            ("inkling-2-mini-varloop", "2dsd", .6, .95, (), new),
+            ("inkling-2-mini-varloop", "2dsd", .6, 1., proposal, new),
+            ("inkling-2-mini-varloop", "2dsd", .6, 1., ("--stage", "stage1", "--d1", "3", *proposal), None),
+            ("inkling-2-mini-varloop", "2dsd", .6, 1., ("--loops", "4", "--stage", "stage1", "--d1", "3", *proposal), new),
+            ("inkling-2-mini-varloop", "2dsd", 0., .95, (), None),
+            ("inkling-2-mini-varloop", "2dsd", .6, 1., (), None),
+            ("inkling-2-mini-varloop", "2dsd", .6, 1., ("--proposal-top-p", "1"), None),
+            ("inkling-2-mini-varloop", "ar", .6, 1., (), None),
+            ("inkling-2-mini", "2dsd", .6, 1., proposal, None),
+            ("inkling-2-mini", "ar", .6, .95, ("--revision", "another-revision"), new),
+            (str(variable), "ar", .6, .95, (), new),
+            (str(fixed), "ar", .6, .95, (), old),
+            ("other/repo", "ar", .6, .95, ("--revision", "fixed"), old),
+            ("ouro-1.4b-thinking", "2dsd", .6, .95, (), None),
+            ("ouro-1.4b-thinking", "ar", .6, .95, (), None),
+        )):
+            out = self.root / f"run-{i}.jsonl"
+            flags = ("--temperature", str(temp), "--top-p", str(p), *extra)
+            opts = dict(model=model, method=method, out=out)
+            with self.subTest(model=model, method=method, temperature=temp, top_p=p, extra=extra):
+                self.run_benchmark(*flags, "--limit", "1", **opts)
+                first = self.lines(out)[0]
+                identity = first["run_identity"]
+                self.assertEqual(field in identity, expected is not None)
+                self.assertEqual(identity.get(field), expected)
+                before = out.read_bytes()
+                for prior in incompatible[expected]:
+                    if prior is None:
+                        identity.pop(field)
+                    else:
+                        identity[field] = prior
+                    out.write_text(json.dumps(first) + "\n")
+                    journal = out.read_bytes()
+                    with self.assertRaises(SystemExit):
+                        self.run_benchmark(*flags, "--limit", "2", **opts)
+                    self.assertIn(field, self.stderr.getvalue())
+                    self.assertEqual(out.read_bytes(), journal)
+                out.write_bytes(before)
+                self.run_benchmark(*flags, "--limit", "2", **opts)
+                self.assertEqual(len(self.lines(out)), 2)
+
     """inkling-2-mini and checkpoints of model_type inkling2_loop: the pinned checkpoint, fixed EOS ids,
     per-loop KV unless sharing is asked for, no registry drafter, and its own runner for --method ar."""
 
@@ -448,15 +534,18 @@ class Inkling2(BenchmarkRun):
             self.run_benchmark(model=model, drafter="d" if model == "m" else None, out=self.root / f"{index}.jsonl")
         self.assertEqual(self.engines.eos, [None] * 4)
 
-    def test_a_block_needs_an_explicit_drafter(self):
-        """The registry has no Inkling2 drafter: a drafting run fails with that reason, an explicit
-        --drafter runs."""
+    def test_fixed_mini_drafts_with_an_explicit_export_only(self):
+        """The registry has no drafter for the fixed checkpoint: a drafting run fails with that reason,
+        native AR records none and an explicit --drafter runs."""
         with self.assertRaises(SystemExit):
-            self.run_benchmark(model="inkling-2-mini", drafter=None)
+            self.run_benchmark(model="inkling-2-mini", drafter=None, out=self.root / "fixed-mini.jsonl")
         self.assertIn("inkling-2-mini has no published drafter", self.stderr.getvalue())
         self.assertEqual(self.engines.constructed, [])
-        self.run_benchmark(model="inkling-2-mini", drafter="me/drafter@1")
-        self.assertEqual(self.identity(self.out), dict(self.PIN, drafter="me/drafter@1"))
+        ar = self.root / "fixed-mini-native-ar.jsonl"
+        self.run_benchmark(method="ar", model="inkling-2-mini", drafter=None, out=ar)
+        self.assertIsNone(self.lines(ar)[0]["run_identity"]["drafter"])
+        self.run_benchmark(model="inkling-2-mini", drafter="me/export", out=self.root / "explicit.jsonl")
+        self.assertEqual(self.engines.constructed[-1]["drafter"], "me/export")
 
     def test_inkling2_has_no_kv_sharing(self):
         """By registry name and for a checkpoint outside the registry: the per-loop policy reaches the engine
@@ -483,22 +572,18 @@ class Inkling2(BenchmarkRun):
         with self.assertRaises(SystemExit):
             self.run_benchmark("--kv-policy", "w64", model="local/ouro", out=self.root / "ouro.jsonl")
         self.assertIn("--kv-policy applies to Dory only", self.stderr.getvalue())
-        with self.assertRaises(SystemExit):
-            self.run_benchmark("--experts", "packed", model="local/ouro", out=self.root / "ouro.jsonl")
-        self.assertIn("--experts and --runner apply to Inkling2 only", self.stderr.getvalue())
         self.assertEqual(self.engines.constructed, [])
 
     def test_another_backend_does_not_resume_a_run(self):
         """The expert backend and the drafter's graphs change the arithmetic or the drafts: a run started
-        without one is not continued with it."""
+        under one runtime of the engine is not continued under another."""
         base = dict(model="inkling-2-mini", drafter="me/drafter@1")
         self.run_benchmark(**base)
         before = self.out.read_bytes()
-        for extra, field in ((("--experts", "packed"), "experts"),
-                             (("--drafter-cuda-graph",), "drafter_cuda_graph"),
-                             (("--drafter-of-other-target",), "drafter_of_other_target")):
+        for field, value in (("experts", "packed"), ("drafter_cuda_graph", True)):
+            self.engines.runtime = {field: value}
             with self.subTest(field=field), self.assertRaises(SystemExit):
-                self.run_benchmark(*extra, **base)
+                self.run_benchmark(**base)
             self.assertIn(field, self.stderr.getvalue())
         self.assertEqual(self.out.read_bytes(), before)
 
@@ -524,8 +609,7 @@ class Inkling2(BenchmarkRun):
     def test_the_number_of_passes_reaches_the_engine_and_names_the_run(self):
         """--loops runs an Inkling2 checkpoint with another number of passes, which gives other outputs: it is
         an engine argument of 2DSD and of plain decoding, a run resumes only at the same count, and a run
-        without the flag records nothing (earlier results resume). The drafter of another count is a
-        separate, deliberate flag."""
+        without the flag records nothing (earlier results resume)."""
         base = dict(model="inkling-2-mini-varloop", drafter="me/drafter@1")
         self.run_benchmark("--limit", "1", **base)
         self.assertEqual(self.engines.engine_kwargs[-1], {})
@@ -533,21 +617,20 @@ class Inkling2(BenchmarkRun):
         self.run_benchmark("--loops", "3", **base)  # the registry's own count is the same run: it resumes
         self.assertEqual(self.engines.engine_kwargs[-1], {})
         self.assertNotIn("loops", self.lines()[-1]["run_identity"])
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit):  # another count is another run
             self.run_benchmark("--loops", "4", **base)
         self.assertIn("loops", self.stderr.getvalue())
         out = self.root / "four.jsonl"
-        self.run_benchmark("--loops", "4", "--drafter-of-other-loops", "--limit", "1", out=out, **base)
-        self.assertEqual(self.engines.engine_kwargs[-1], {"loops": 4, "drafter_of_other_loops": True})
-        identity = self.lines(out)[0]["run_identity"]
-        self.assertEqual((identity["loops"], identity["drafter_of_other_loops"]), (4, True))
+        self.run_benchmark("--loops", "4", "--limit", "1", out=out, **base)
+        self.assertEqual(self.engines.engine_kwargs[-1], {"loops": 4})
+        self.assertEqual(self.lines(out)[0]["run_identity"]["loops"], 4)
         plain = self.root / "four-ar.jsonl"
-        self.run_benchmark("--loops", "4", "--drafter-of-other-loops", method="ar", out=plain, **base)
+        self.run_benchmark("--loops", "4", method="ar", out=plain, **base)
         self.assertEqual(self.engines.engine_kwargs[-1], {"plain": True, "loops": 4})
         self.assertEqual(self.lines(plain)[0]["run_identity"]["loops"], 4)
         with self.assertRaises(SystemExit):
             self.run_benchmark("--loops", "4", model="ouro-1.4b-thinking", drafter=None, out=self.root / "ouro.jsonl")
-        self.assertIn("--loops and --drafter-of-other-loops apply to Inkling2 only", self.stderr.getvalue())
+        self.assertIn("--loops applies to Inkling2 only", self.stderr.getvalue())
 
     def test_a_run_without_a_schedule_names_the_engine_s_best_one(self):
         """Where the engine's default is not its family's preset (Ouro-1.4B, Inkling2 at another number of
@@ -573,23 +656,35 @@ class Inkling2(BenchmarkRun):
         self.run_benchmark("--limit", "1", method="ar", out=plain, **base)
         self.assertIsNone(self.lines(plain)[0]["run_identity"]["stage"])
 
-    def test_the_drafter_kind_chooses_a_registry_drafter(self):
-        """--drafter-kind dflash is the default drafter of a registry name; dspark has none published yet,
-        which is an error before an engine is built, as is a kind next to an explicit --drafter."""
-        self.run_benchmark("--drafter-kind", "dflash", "--limit", "1", model="ouro-1.4b-thinking", drafter=None)
+    def test_the_drafter_type_chooses_a_registry_drafter(self):
+        """Ouro defaults to DFlash. Unsupported and conflicting named choices fail before engine startup."""
+        self.run_benchmark("--drafter-type", "dflash", "--limit", "1", model="ouro-1.4b-thinking", drafter=None)
         self.assertEqual(self.engines.constructed[-1]["drafter"], MODELS["ouro-1.4b-thinking"]["drafters"]["w64"])
         built = len(self.engines.constructed)
-        for extra, drafter, message in ((("--drafter-kind", "dspark"), None, "no published dspark drafter"),
-                                        (("--drafter-kind", "dspark"), "me/export", "the export itself tells its kind")):
+        for extra, drafter, message in ((("--drafter-type", "dflash2"), None, "no published dflash2 drafter"),
+                                        (("--drafter-type", "dspark"), "me/export", "read from the drafter's config.json file")):
             with self.subTest(drafter=drafter), self.assertRaises(SystemExit):
                 self.run_benchmark(*extra, model="ouro-1.4b-thinking", drafter=drafter, out=self.root / "kind.jsonl")
             self.assertIn(message, self.stderr.getvalue())
         self.assertEqual(len(self.engines.constructed), built)
 
-    def test_inkling2_runs_the_runtime_of_the_engine_defaults_unless_asked_otherwise(self):
-        """Without flags an Inkling2 run takes the engine's default runtime (on a GPU the measured one: static
-        runner, tensor cores, packed experts, drafter graphs), which is part of the run identity; each flag
-        replaces one part, and plain decoding has no drafter graphs."""
+    def test_named_exports_reach_the_benchmark_engine(self):
+        cases = (
+            ("inkling-2-mini-varloop", "original", "dflash", "2dsd-inkling-2-mini-varloop-dflash-drafter"),
+            ("inkling-2-mini-varloop", "original", "dflash2", "2dsd-inkling-2-mini-varloop-dflash2-drafter"),
+        )
+        for model, target, kind, slug in cases:
+            with self.subTest(model=model, target=target, kind=kind):
+                out = self.root / f"{kind}.jsonl"
+                self.run_benchmark("--target", target, "--drafter-type", kind, "--limit", "1",
+                                   model=model, drafter=None, out=out)
+                self.assertEqual(self.engines.constructed[-1]["drafter"], f"minseo25/{slug}")
+                self.assertEqual(self.lines(out)[0]["run_identity"]["drafter"], f"minseo25/{slug}")
+
+    def test_inkling2_records_the_runtime_of_the_engine_defaults(self):
+        """An Inkling2 run takes the engine's default runtime (on a GPU the measured one: static runner,
+        tensor cores, packed experts, drafter graphs), which is part of the run identity; plain decoding has
+        no drafter graphs."""
         base = dict(model="inkling-2-mini", drafter="me/drafter@1")
         measured = {"runner": "static", "tensor_cores": True, "experts": "packed", "drafter_cuda_graph": True}
         self.engines.runtime = dict(measured)
@@ -597,28 +692,14 @@ class Inkling2(BenchmarkRun):
         self.assertEqual(self.engines.engine_kwargs[-1], {})  # the engine resolves its own defaults (and warns)
         identity = self.lines()[0]["run_identity"]
         self.assertEqual({name: identity[name] for name in measured}, measured)
-        other = self.root / "other.jsonl"
-        self.run_benchmark("--runner", "batched", "--no-tensor-cores", "--experts", "dense",
-                           "--no-drafter-cuda-graph", "--limit", "1", out=other, **base)
-        self.assertEqual(self.engines.engine_kwargs[-1], {"runner": "batched", "tensor_cores": False,
-                                                           "experts": "dense", "drafter_cuda_graph": False})
-        identity = self.lines(other)[0]["run_identity"]
-        self.assertEqual(identity["experts"], "dense")
-        self.assertFalse({"runner", "tensor_cores", "drafter_cuda_graph"} & set(identity))
-        with self.assertRaises(SystemExit):  # another runtime is another run
-            self.run_benchmark("--runner", "batched", **base)
         plain = self.root / "plain.jsonl"
         self.run_benchmark(method="ar", out=plain, **base)
         self.assertEqual(self.engines.engine_kwargs[-1], {"plain": True})
         identity = self.lines(plain)[0]["run_identity"]
         self.assertEqual((identity["runner"], identity["experts"]), ("static", "packed"))
         self.assertNotIn("drafter_cuda_graph", identity)
-        # Humming's expert GEMM is part of the identity when it runs, installed or given by --humming DIR;
-        # --humming with a runtime that would not run it is an error.
+        # Humming's expert GEMM is part of the identity when it runs.
         self.assertNotIn("humming", identity)
-        with self.assertRaises(SystemExit):
-            self.run_benchmark("--humming", str(self.root), "--limit", "1", out=self.root / "none.jsonl", **base)
-        self.assertIn("Humming's expert GEMM would not run", self.stderr.getvalue())
         self.engines.expert_backend = "humming"
         installed = self.root / "installed.jsonl"
         self.run_benchmark("--limit", "1", out=installed, **base)
@@ -641,10 +722,10 @@ class Inkling2(BenchmarkRun):
             self.engines = FakeEngines(model_type=model_type)
             out = self.root / f"ar-{index}.jsonl"
             with self.subTest(model=model):
-                self.run_benchmark("--experts", "packed", method="ar", model=model, out=out)
+                self.run_benchmark(method="ar", model=model, out=out)
                 self.assertEqual(self.engines.constructed[-1]["drafter"], None)
                 self.assertEqual(self.engines.constructed[-1]["kv_policy"], "native")
-                self.assertEqual(self.engines.engine_kwargs, [{"plain": True, "experts": "packed"}])
+                self.assertEqual(self.engines.engine_kwargs, [{"plain": True}])
                 identity = self.lines(out)[0]["run_identity"]
                 self.assertEqual((identity["method"], identity["kv_policy"], identity["drafter"]),
                                  ("ar", "native", None))

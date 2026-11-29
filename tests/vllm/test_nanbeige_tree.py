@@ -12,6 +12,7 @@ from helpers import cuda_test
 from torch import nn
 from vllm.model_executor.models.nanbeige_2d import (
     NativeNanbeigeTreeRunner,
+    NativeNanbeigeVisitRunner,
     TreeSpan,
 )
 from vllm.v1.spec_decode import nanbeige_2d as rpc
@@ -216,6 +217,65 @@ class NanbeigeCpuBehavior(unittest.TestCase):
         )
         runner.prefill(torch.tensor(self.prompt))
         return runner
+
+    def test_native_dspark_prompt_and_tree_keep_the_trained_loop_for_each_tap(self):
+        model = _TinyNanbeige().double()
+        runner = NativeNanbeigeVisitRunner(
+            model, 128, visits=(0, 2, 4), num_target_layers=6,
+            max_nodes=4, attention_backend="sdpa",
+        )
+        cache = {}
+        tokens = torch.tensor(self.prompt)
+        positions = torch.arange(len(tokens))
+        first = _serial_loop(model, model.embed_input_ids(tokens), positions, 0, cache, prefill=True)
+        second = _serial_loop(model, first.hidden, positions, 1, cache, prefill=True)
+        width = model.config.hidden_size
+
+        def expected(early, late):
+            return torch.cat((early.features[:, :width], early.hidden, late.features[:, width:2 * width]), -1)
+
+        result = runner.prefill(tokens)
+        torch.testing.assert_close(result.features, expected(first, second), atol=2e-12, rtol=2e-12)
+        runner.register(0, None, self.tail[0])
+        token = torch.tensor([self.tail[0]])
+        embedding = model.embed_input_ids(token)
+        position = torch.tensor([len(tokens)])
+        first = _serial_loop(model, embedding, position, 0, cache)
+        second = _serial_loop(model, first.hidden, position, 1, cache)
+        early, = runner.advance([TreeSpan(0, 0, embedding[0])])
+        torch.testing.assert_close(early.features, expected(first, first), atol=2e-12, rtol=2e-12)
+        late, = runner.advance([TreeSpan(0, 1, early.hidden[0], early.features[0])])
+        torch.testing.assert_close(late.features, expected(first, second), atol=2e-12, rtol=2e-12)
+
+    def test_final_only_prefill_skips_early_taps_and_preserves_direct_spans(self):
+        from unittest.mock import patch
+
+        ids = torch.tensor(self.prompt)
+        for window in (None, 64):
+            with self.subTest(window=window):
+                prefix = self.runner(_TinyNanbeige(window).double()).prefix
+                widths = []
+                compute = prefix._forward_layers
+
+                def record(inputs):
+                    result = compute(inputs)
+                    widths.append(result.features.shape[-1])
+                    return result
+
+                with patch.object(prefix, "_forward_layers", record):
+                    result = prefix.prefill(ids)
+                    self.assertEqual(widths, [0, prefix.nf * prefix.H])
+                    widths.clear()
+                    # Consumers of unrolled features need the tapped layers at intermediate passes.
+                    with patch.object(prefix, "combine_loop_features", lambda _, __, r: r.features, create=True):
+                        reference = prefix.prefill(ids)
+                    self.assertEqual(widths, [prefix.nf * prefix.H] * prefix.R)
+                    self.assertTrue(torch.equal(result.hidden, reference.hidden))
+                    self.assertTrue(torch.equal(result.features, reference.features))
+                    if window is None:
+                        prefix.reset()
+                        direct = prefix.run(0, 0, prefix.embed(ids))
+                        self.assertEqual(direct.features.shape, result.features.shape)
 
     def test_float64_mixed_loop_pipeline_matches_independent_serial(self):
         for window in (None, 64, 4):

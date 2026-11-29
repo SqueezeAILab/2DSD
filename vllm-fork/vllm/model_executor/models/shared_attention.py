@@ -216,7 +216,6 @@ def shared_last_attention(query: torch.Tensor, key: torch.Tensor, value: torch.T
     metadata, layer, cache = get_attention_context(names[loop])[:3]
     if metadata is None:
         return torch.zeros_like(query)  # Memory profiling, before caches exist.
-    final_metadata, _, final_cache = get_attention_context(names[-1])[:3]
     count, d = metadata.num_actual_tokens, layer.head_size
     q = query[:count].reshape(count, layer.num_heads, d)
     k = key[:count].reshape(count, layer.num_kv_heads, d)
@@ -229,22 +228,9 @@ def shared_last_attention(query: torch.Tensor, key: torch.Tensor, value: torch.T
     )
     if not fuse_write:
         _write(layer, cache, metadata.slot_mapping[:count], k, v)
-    old_lengths, current_lengths, decode = _shared_lengths(context, metadata, window)
-    final_k, final_v = final_cache.transpose(1, 2).split(d, -1)
     version = get_flash_attn_version(head_size=d)
     scale = layer.impl.scale
-    # Sliding layers (span S) clip both history sources to j >= t - S + 1.
-    memory_span = {"window_size": (sliding - 1 - window, 0)} if sliding else {}
     native_span = {"window_size": (sliding - 1, 0)} if sliding else {}
-    output = torch.empty_like(query).view(-1, layer.num_heads, d)
-    if count < output.shape[0]:
-        output[count:].zero_()
-    # FlashAttention-2 writes the LSE of a query block with no visible key in the padded
-    # [batch, heads, max_seqlen_q] layout, outside the unpadded [heads, tokens] buffer it
-    # returns (observed with GQA and head_dim 256 on A100, overwriting query_start_loc
-    # and positions). Every history call therefore gives each sequence at least one key
-    # and only decode queries, whose blocks always contain a query that sees it; rows
-    # without history are masked.
     if prefill_active:
         # Eager step: prompt queries read their current same-loop native K/V only.
         native_out, native_lse = flash_attn_varlen_func(
@@ -256,6 +242,30 @@ def shared_last_attention(query: torch.Tensor, key: torch.Tensor, value: torch.T
             softmax_scale=scale, causal=True,
             return_softmax_lse=True, fa_version=version, **native_span,
         )
+        if context.loop_kv_prefill_only:
+            # The native call already produced every live row. Preserve padding
+            # and the KV write above for the decode steps that follow.
+            if count == query.shape[0]:
+                return native_out.reshape_as(query)
+            result = torch.empty_like(query)
+            result[:count].copy_(native_out.reshape_as(query[:count]))
+            result[count:].zero_()
+            return result
+    final_metadata, _, final_cache = get_attention_context(names[-1])[:3]
+    old_lengths, current_lengths, decode = _shared_lengths(context, metadata, window)
+    final_k, final_v = final_cache.transpose(1, 2).split(d, -1)
+    # Sliding layers (span S) clip both history sources to j >= t - S + 1.
+    memory_span = {"window_size": (sliding - 1 - window, 0)} if sliding else {}
+    output = torch.empty_like(query).view(-1, layer.num_heads, d)
+    if count < output.shape[0]:
+        output[count:].zero_()
+    # FlashAttention-2 writes the LSE of a query block with no visible key in the padded
+    # [batch, heads, max_seqlen_q] layout, outside the unpadded [heads, tokens] buffer it
+    # returns (observed with GQA and head_dim 256 on A100, overwriting query_start_loc
+    # and positions). Every history call therefore gives each sequence at least one key
+    # and only decode queries, whose blocks always contain a query that sees it; rows
+    # without history are masked.
+    if prefill_active:
         memory_out = torch.zeros_like(native_out)
         memory_lse = torch.full_like(native_lse, float("-inf"))
         requests = decode.nonzero().squeeze(1)

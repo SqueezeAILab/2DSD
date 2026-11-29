@@ -29,6 +29,12 @@ token and block_size - 1 masks (sample_from_anchor false), as for DFlash. With s
 token's slot drafts the first token, so block_size slots draft block_size tokens and 2DSD runs the export
 with blocks of up to block_size + 1 (the given token and the drafted ones).
 
+A DFlash-2 drafter ships speculators' convolutions (layers.N.attention_conv.*, layers.N.mlp_conv.*) and
+candidate selector (candidate_selector.*) under their module names, declares the DFlash2DraftModel
+architecture and describes them in loopedtf_drafter.dflash2: the taps and group size of the convolutions, the
+rank and candidate count of the selector, and block_rows, the block the convolutions were trained in (the
+given token and block_size - 1 masks).
+
   python -m training.drafter.export --checkpoint RUN/drafter/best.pt --out EXPORT [--target-path DIR] \\
       [--target-name ORG/NAME]
 """
@@ -198,6 +204,16 @@ def main(argv=None):
     if inkling2:
         config["loopedtf_drafter"]["target_head"] = {"kind": "inkling2-shared",
                                                      "softcap": target["text_config"]["final_logit_softcapping"]}
+    if ck.get("dflash2"):  # speculators' DFlash-2: local convolutions in every layer and a candidate selector
+        config["architectures"] = ["DFlash2DraftModel"]
+        settings = ck["dflash2"]
+        config["loopedtf_drafter"]["dflash2"] = {
+            "conv_kernel_size": settings["conv_kernel"], "conv_group_size": settings["conv_group"],
+            "selector_rank": settings["selector_rank"], "selector_top_k": settings["selector_top_k"],
+            # The convolutions stay inside a block of this many query rows (the given token and the masks).
+            "block_rows": settings["slots"],
+            # The selector corrects the head's logits before their cap, as in training.
+            "selector_softcap": "after-correction" if inkling2 else None}
     if ck.get("heads"):
         config["loopedtf_drafter"]["dspark"] = {"markov_rank": ck["heads"]["rank"],
                                                 "markov_head_type": ck["heads"]["type"],

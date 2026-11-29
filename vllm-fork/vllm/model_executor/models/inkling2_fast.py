@@ -130,6 +130,7 @@ class FastInkling2(NativeInkling2):
         self.humming = humming_supported(self)
         self.fused_attention = self.device.type == "cuda" if fused_attention is None else bool(fused_attention)
         self._weights, self._moe_configs, self._humming = {}, {}, {}
+        self._residual_queries, self._cross_pass_queries = {}, {}
 
     def humming_experts(self, layer):
         """The packed experts of ``layer`` as Humming tensors, built on first use."""
@@ -139,8 +140,19 @@ class FastInkling2(NativeInkling2):
 
             c = self.config
             shapes = ((2 * c.intermediate_size, c.hidden_size), (c.hidden_size, c.intermediate_size))
-            found = self._humming[layer] = HummingExperts(self.checkpoint.experts(layer), shapes)
+            found = self._humming[layer] = HummingExperts(self.checkpoint.experts(layer, cache=False), shapes)
         return found
+
+    def _conv(self, plane, stream, x, weight, dynamic=None):
+        if self.device.type != "cuda" or torch.is_grad_enabled():
+            return super()._conv(plane, stream, x, weight, dynamic)
+        from vllm.model_executor.models.inkling2_ops import sequence_conv
+
+        history = None if plane is None else plane.conv.get(stream)
+        y, tail = sequence_conv(x, weight, history, dynamic, save_history=plane is not None)
+        if plane is not None:
+            plane.conv[stream] = tail
+        return y
 
     def _lw(self, layer, name):
         key = (layer, name)
@@ -148,6 +160,16 @@ class FastInkling2(NativeInkling2):
         if found is None:
             found = self._weights[key] = super()._lw(layer, name)
         return found
+
+    def _query(self, name):
+        if name not in self._residual_queries:
+            self._residual_queries[name] = super()._query(name)
+        return self._residual_queries[name]
+
+    def _message_queries(self, layer):
+        if layer not in self._cross_pass_queries:
+            self._cross_pass_queries[layer] = super()._message_queries(layer)
+        return self._cross_pass_queries[layer]
 
     def _linear(self, x, layer, name):
         with tensor_cores():
@@ -208,6 +230,6 @@ class FastInkling2(NativeInkling2):
         with tensor_cores():
             return super().readout_logits(hidden)
 
-    def forward(self, tokens, **options):
+    def _forward(self, tokens, **options):
         with tensor_cores(False):  # AttnRes keeps FP32 products; the methods above enable TF32
-            return super().forward(tokens, **options)
+            return super()._forward(tokens, **options)

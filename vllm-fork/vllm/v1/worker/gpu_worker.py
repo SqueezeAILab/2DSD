@@ -466,7 +466,7 @@ class Worker(WorkerBase):
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
-                f"GiB, reserved {format_gib(kv_cache_memory_bytes)} GiB memory for "
+                f"GiB, using a {format_gib(kv_cache_memory_bytes)} GiB budget for "
                 "KV Cache as specified by kv_cache_memory_bytes config and "
                 "skipped memory profiling. This does not respect the "
                 "gpu_memory_utilization config. Only use kv_cache_memory_bytes "

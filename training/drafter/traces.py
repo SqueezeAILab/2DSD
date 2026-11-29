@@ -6,6 +6,12 @@ budget is prompt + output tokens with natural EOS. A response that falls into a 
 online at the loop onset (loop_onset below) and saved up to that onset with finish_reason "loop",
 so no budget is spent on the repetition.
 
+--no-loop-stop lets every response run to EOS or to the budget instead, as speculators regenerates
+responses (train on such traces with --keep-degenerate). --regenerate TRACES queues only the
+responses of an existing trace directory that were stopped at a loop, with the prompts and sampling
+settings saved there and without the loop stop; collect then writes TRACES's pools with those
+responses replaced, a complete trace directory.
+
 --variant w64 is the shared-KV checkpoint served with its trained read rule (native single-pass
 prompt, last-loop KV outside the W-token local window); the vLLM fork applies it because the
 checkpoint's config.json declares loopedtf_kv_policy / loopedtf_kv_window (training.kd.fix_config
@@ -30,6 +36,8 @@ Requests a stopped or failed worker had claimed but not finished stay unfinished
 
   python -m training.drafter.traces launch --out TRACES --model ouro-1.4b-thinking --variant w64 \\
       --target-path W64_CHECKPOINT --prompts PROMPTS_V2 --gpus 0 1 2 3 4 5 6 7
+  python -m training.drafter.traces launch --out TRACES_NOLOOPSTOP --model ouro-1.4b-thinking --variant w64 \\
+      --target-path W64_CHECKPOINT --regenerate TRACES --gpus 0 1 2 3
 """
 from __future__ import annotations
 
@@ -49,6 +57,7 @@ from pathlib import Path
 from ..common import registry
 from ..common.chat import eos_ids, load_tokenizer, ouro_turns, render_native, system_messages
 from ..common.io import file_sha, locked, read_jsonl, read_jsonl_partial
+from .traces_remote import claim, iter_rows, open_trace_sink
 from ..sharekv.policy import NATIVE, POLICY_KEY, SHARED, checkpoint_policy, config_keys
 
 POOL_ORDER = ("dev", "eval", "train")
@@ -242,16 +251,44 @@ def render(settings, rows):
                  "system": system_messages(family)}
 
 
+def loop_stopped_items(settings):
+    """The requests of a regeneration: the loop-stopped responses of settings["regenerate"], as queued then."""
+    source = Path(settings["regenerate"])
+    config = Path(settings["target_path"]) / "config.json"
+    target_hash = settings.get("target_config_sha256") or (file_sha(config) if config.is_file() else None)
+    expected = {"variant": settings["variant"], "max_total_tokens": settings["budget"],
+                "target_config_sha256": target_hash}
+    items = []
+    for pool in settings["pools"]:
+        for r in read_jsonl(source / f"{pool}.jsonl"):
+            if r["model"] != settings["model"]:
+                raise RuntimeError(f"{source} holds traces of {r['model']}, not of {settings['model']}")
+            for key, want in expected.items():
+                if want is not None and r.get(key) is not None and r[key] != want:
+                    raise RuntimeError(f"{source}: trace {r['id']} has {key}={r[key]}, expected {want}")
+            if r["finish_reason"] == "loop":
+                items.append({k: r[k] for k in ("pool", "source", "domain", "origin", "prompt_id", "prompt_ids", "id",
+                                                "sampling")})
+    return items
+
+
 def init(out, settings):
-    """Pending work = greedy and selected sampled requests minus finished outputs, in pool order."""
+    """Pending work = greedy and selected sampled requests minus finished outputs, in pool order; for a
+    regeneration, the loop-stopped responses of its source traces."""
     out = Path(out)
-    prompts = Path(settings["prompts"])
-    rows = [r for pool in settings["pools"] for r in read_jsonl(prompts / f"{pool}.jsonl")]
-    prompt_ids, rendering = render(settings, rows)
-    done = {r["id"] for path in (out / "raw").glob("*.jsonl") for r in read_jsonl_partial(path)}
+    prompts = Path(settings["regenerate"] if settings.get("regenerate") else settings["prompts"])
+    if settings.get("regenerate") and prompts.resolve() == out.resolve():
+        raise ValueError("collect writes regenerated pools into --out; use a directory separate from --regenerate")
+    done = {r["id"] for path in (out / "raw").glob("*.jsonl") for r in iter_rows(path)}
     budget = settings["budget"]
     sampling = SAMPLING[registry.family(settings["model"])]
     items = []
+    if settings.get("regenerate"):
+        items, rendering = loop_stopped_items(settings), {"rule": "prompt_ids of the regenerated traces"}
+        rows = []
+    else:
+        rows = [r for pool in settings["pools"] for r in read_jsonl(prompts / f"{pool}.jsonl")]
+        prompt_ids, rendering = render(settings, rows)
     for r in rows:
         base = {**{k: r[k] for k in ("pool", "source", "domain", "origin")}, "prompt_id": r["id"],
                 "prompt_ids": prompt_ids[r["id"]]}
@@ -272,21 +309,12 @@ def init(out, settings):
         (queue / "init.json").write_text(json.dumps({
             "settings": settings, "rendering": rendering, "sampling_settings": sampling,
             "loop_stop": {"window": LOOP_WINDOW, "ngram": LOOP_NGRAM, "min_unique": LOOP_MIN_UNIQUE,
-                          "stride": LOOP_STRIDE},
+                          "stride": LOOP_STRIDE} if settings.get("loop_stop", True) else None,
             "pending": len(items), "pending_sampled": sum(i["sampling"] is not None for i in items), "done": len(done),
             "pool_sha256": {p: file_sha(prompts / f"{p}.jsonl") for p in settings["pools"]}}, indent=1))
     for stop in queue.glob("stop*"):
         stop.unlink()
     print(json.dumps({"model": settings["model"], "pending": len(items), "done": len(done)}), flush=True)
-
-
-def claim(queue, pending, count):
-    with locked(queue):
-        state = json.loads((queue / "state.json").read_text())
-        start = state["next"]
-        state["next"] = min(len(pending), start + count)
-        (queue / "state.json").write_text(json.dumps(state))
-    return pending[start:state["next"]]
 
 
 @contextmanager
@@ -308,6 +336,7 @@ def worker(out, gpu, max_num_seqs, refill):
     model, variant, budget = settings["model"], settings["variant"], settings["budget"]
     path = Path(settings["target_path"])
     policy, overrides = target_policy(path, variant, settings["kv_policy"], settings["window"])
+    loop_stop = settings.get("loop_stop", True)  # false: a queue built with --no-loop-stop or --regenerate
     queue = queue_dir(out)
     out_dir = Path(out) / "raw"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -347,7 +376,7 @@ def worker(out, gpu, max_num_seqs, refill):
             tokens += record["generated_tokens"]
             finished += 1
 
-        with (out_dir / f"gpu{gpu}.jsonl").open("a") as sink:
+        with open_trace_sink(out_dir / f"gpu{gpu}.jsonl") as sink:
             while True:
                 if not stopping and ((queue / "stop").exists() or (queue / f"stop-gpu{gpu}").exists()):
                     stopping = True
@@ -383,7 +412,11 @@ def worker(out, gpu, max_num_seqs, refill):
                         continue  # a delta after the request was stopped for looping
                     item, need, watch = entry
                     completion = output.outputs[0]
-                    onset = watch.extend(completion.token_ids)
+                    if loop_stop:
+                        onset = watch.extend(completion.token_ids)
+                    else:  # the response runs to EOS or to its budget
+                        watch.ids.extend(completion.token_ids)
+                        onset = None
                     if onset is not None:  # also in the final delta (EOS or the length cap)
                         if not output.finished:
                             aborted.append(output.request_id)
@@ -459,8 +492,8 @@ def launch(out, gpus, max_num_seqs, refill):
 def status(out):
     queue = queue_dir(out)
     state = json.loads((queue / "state.json").read_text())
-    pending = len(read_jsonl_partial(queue / "pending.jsonl"))
-    rows = [r for path in (Path(out) / "raw").glob("*.jsonl") for r in read_jsonl_partial(path)]
+    pending = sum(1 for _ in iter_rows(queue / "pending.jsonl"))
+    rows = (r for path in (Path(out) / "raw").glob("*.jsonl") for r in iter_rows(path))
     by_pool = {}
     for r in rows:
         key = r["pool"] + ("/sampled" if r.get("sampling") else "")
@@ -475,10 +508,14 @@ def status(out):
 
 def collect(out, pools=None, allow_missing=False):
     """Write <pool>.jsonl in request order. allow_missing collects an unfinished queue (the traces that
-    exist, with the count of missing ones in the manifest) instead of raising."""
+    exist, with the count of missing ones in the manifest) instead of raising. A regeneration writes its
+    source's pools with the regenerated responses in the place of the loop-stopped ones (a response not
+    regenerated yet stays as the source has it)."""
     out = Path(out)
-    pools = pools or load_settings(out)["pools"]
-    new = {r["id"]: r for path in sorted((out / "raw").glob("*.jsonl")) for r in read_jsonl_partial(path)}
+    settings = load_settings(out)
+    pools = pools or settings["pools"]
+    source = Path(settings["regenerate"]) if settings.get("regenerate") else None
+    new = {r["id"]: r for path in sorted((out / "raw").glob("*.jsonl")) for r in iter_rows(path)}
     requests = read_jsonl_partial(queue_dir(out) / "requests.jsonl")
     summary = {}
     for name in pools:
@@ -487,18 +524,31 @@ def collect(out, pools=None, allow_missing=False):
         if missing and not allow_missing:
             raise RuntimeError(f"{name}: {len(missing)} requests have no finished trace")
         ids = [i for i in ids if i in new]
-        if not ids:
+        if not ids and source is None:
             continue
-        rows = [{**new[i], "degenerate": is_degenerate(new[i]["output_ids"])} for i in ids]
+        fresh = {i: {**new[i], "degenerate": is_degenerate(new[i]["output_ids"])} for i in ids}
+        if source is None:
+            rows = list(fresh.values())
+        else:
+            rows = read_jsonl(source / f"{name}.jsonl")
+            for i, old in enumerate(rows):
+                replacement = fresh.get(old["id"])
+                if replacement is None:
+                    continue
+                for key in ("model", "variant", "target_config_sha256", "pool", "prompt_ids", "sampling"):
+                    if key in old and replacement.get(key) != old[key]:
+                        raise ValueError(f"{old['id']}: regenerated trace has a different {key}")
+                rows[i] = {**replacement, "regenerated": "no loop stop"}
         (out / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         lengths = sorted(len(r["prompt_ids"]) + len(r["output_ids"]) for r in rows)
         summary[name] = {"traces": len(rows), "missing": len(missing),
+                         **({} if source is None else {"regenerated": len(fresh)}),
                          "sampled": sum(bool(r.get("sampling")) for r in rows),
                          "degenerate": sum(r["degenerate"] for r in rows),
                          "length_capped": sum(r["finish_reason"] == "length" for r in rows),
                          "loop_stopped": sum(r["finish_reason"] == "loop" for r in rows),
-                         "total_tokens_p50_p90_max": [lengths[len(lengths) // 2], lengths[int(len(lengths) * .9)],
-                                                      lengths[-1]]}
+                         "total_tokens_p50_p90_max": ([lengths[len(lengths) // 2], lengths[int(len(lengths) * .9)],
+                                                      lengths[-1]] if lengths else [])}
     path = out / "manifest.json"
     merged = json.loads(path.read_text()) if path.exists() else {}
     path.write_text(json.dumps(merged | summary, indent=2) + "\n")
@@ -515,7 +565,13 @@ def main(argv=None):
                                                 "(default: the repository in configs/models.json)")
     launch_p.add_argument("--target-name", help="target identifier recorded in every trace "
                                                 "(default: the registry or HF id; <model>-<variant> for a local path)")
-    launch_p.add_argument("--prompts", type=Path, required=True, help="prompt pool directory (<pool>.jsonl, manifest.json)")
+    launch_p.add_argument("--prompts", type=Path, help="prompt pool directory (<pool>.jsonl, manifest.json)")
+    launch_p.add_argument("--regenerate", type=Path, metavar="TRACES",
+                          help="instead of --prompts: queue the loop-stopped responses of this trace directory, "
+                               "without the loop stop; collect writes its pools with them replaced")
+    launch_p.add_argument("--no-loop-stop", action="store_true",
+                          help="do not stop a response at a loop onset: it runs to EOS or to the budget, as "
+                               "speculators regenerates responses (train on such traces with --keep-degenerate)")
     launch_p.add_argument("--budget", type=int, default=16384, help="prompt + output tokens")
     launch_p.add_argument("--sampled-fraction", type=float, default=0.25)
     launch_p.add_argument("--pools", nargs="+", choices=POOL_ORDER, default=list(POOL_ORDER))
@@ -543,15 +599,22 @@ def main(argv=None):
         sub.add_argument("--out", type=Path, required=True, help="trace directory of one model and variant")
     args = parser.parse_args(argv)
     if args.command == "launch":
+        if (args.prompts is None) == (args.regenerate is None):
+            parser.error("launch needs --prompts or --regenerate (one of them)")
         path = registry.resolve_target(args.model, args.variant, args.target_path)
         target_policy(path, args.variant, args.kv_policy, args.window)  # fail before building the queue
         settings = {"model": args.model, "variant": args.variant, "target_path": str(Path(path).resolve()),
                     "target": args.target_name or registry.label(args.target_path or args.model, args.variant)
                     or f"{args.model}-{args.variant}",
-                    "prompts": str(args.prompts.resolve()), "budget": args.budget,
+                    "prompts": args.prompts and str(args.prompts.resolve()), "budget": args.budget,
                     "pools": [p for p in POOL_ORDER if p in args.pools], "sampled_fraction": args.sampled_fraction,
                     "kv_policy": args.kv_policy, "window": args.window, "ouro_tokenizer": args.ouro_tokenizer,
                     "gpu_lock_dir": args.gpu_lock_dir}
+        # Recorded only then, so that the settings of the other queues do not change.
+        if args.regenerate:
+            settings.update(regenerate=str(args.regenerate.resolve()), loop_stop=False)
+        elif args.no_loop_stop:
+            settings["loop_stop"] = False
         init(args.out, settings)
         launch(args.out, args.gpus, args.max_num_seqs, args.refill)
     elif args.command == "join":

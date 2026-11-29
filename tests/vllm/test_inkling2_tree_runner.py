@@ -21,6 +21,7 @@ from vllm.model_executor.models.inkling2_batch import ExpertBank, Inkling2BatchR
 from vllm.model_executor.models.inkling2_fast import FastInkling2, tensor_cores
 from vllm.model_executor.models.inkling2_graph import Inkling2GraphRunner
 from vllm.model_executor.models.inkling2_reference import Inkling2Cache, Inkling2Plane, NativeInkling2
+from vllm.v1.spec_decode.inkling2_2d import run_inkling2_finalized
 from vllm.v1.spec_decode.looped_2d_finalized import FinalizedTreeExecutor as Executor
 
 PROMPT = [5, 17, 3, 42, 9, 11, 2]
@@ -225,6 +226,101 @@ def test_sequential_readouts_and_features_match_the_reference_at_every_depth(Run
     assert_planes_equal(target.prefix.planes, cache.planes)
 
 
+@pytest.mark.parametrize("d1", [1, R], ids=["depth-only", "plain-ar"])
+def test_worker_without_drafter_skips_feature_taps_and_prefix_buffer(Runner, model, d1, monkeypatch):
+    expected, _ = reference_decode(model, 8)
+    worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: SimpleNamespace(native=model)))
+    runner_name = {Inkling2TreeRunner: "reference", Inkling2BatchRunner: "batched", Inkling2GraphRunner: "static"}
+    native_prefill = model.prefill
+    commit = Runner.commit
+
+    def prefill(*args, **kwargs):
+        assert not kwargs["taps"], "a drafter-free prefill asked the target for feature taps"
+        return native_prefill(*args, **kwargs)
+
+    def commit_verified(target, nodes, features=None):
+        assert features is None, "a drafter-free commit received a prefix feature buffer"
+        return commit(target, nodes, features=features)
+
+    monkeypatch.setattr(model, "prefill", prefill)
+    monkeypatch.setattr(Runner, "commit", commit_verified)
+    [result] = run_inkling2_finalized(
+        worker, [dict(prompt_ids=PROMPT, max_new=8)], k=1, stage="stage1", d1=d1, runner=runner_name[Runner],
+        max_model_len=64, initial_capacity=16,
+    )
+    assert result["output_ids"] == expected
+    assert result["settings"]["feature_layers"] == []
+
+
+def test_graph_grid_changes_when_a_cached_full_depth_becomes_shallow(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import Mock
+
+    from vllm.v1.spec_decode import inkling2_2d as worker_path
+    from vllm.v1.spec_decode.looped_dflash_context import drafting_grid
+
+    model = SimpleNamespace(config=SimpleNamespace(num_passes=3, num_hidden_layers=24))
+    worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: SimpleNamespace(native=model)),
+                             _inkling2_runtime={})
+    (tmp_path / "config.json").write_text(json.dumps({"loopedtf_drafter": {
+        "input_format": "loop-context", "target_loops": 3, "feature_layers_per_loop": [2]}}))
+    adapters = []
+
+    def new_adapter(*args, **kwargs):
+        adapter = Mock(first_slot=1, fc=SimpleNamespace(shape=(1, 1)))
+        adapters.append(adapter)
+        return adapter
+
+    def new_runner(model, depths, *, loops, **kwargs):
+        return Mock(R=loops, device=torch.device("cuda"), nf=1, H=1)
+
+    monkeypatch.setattr(worker_path, "Inkling2GraphRunner", new_runner)
+    monkeypatch.setattr(worker_path.ContextDFlashAdapter, "from_export", new_adapter)
+    monkeypatch.setattr(worker_path, "FinalizedTreeExecutor", Mock())
+    for loops, depth in [(3, 3), (3, 3), (4, 3), (4, 4), (3, 3)]:
+        # No requests or CUDA allocation; exercise the same dispatch, option key, and prewarm call as serving.
+        assert run_inkling2_finalized(worker, [], str(tmp_path), k=8, stage="stage1", d1=depth, loops=loops,
+                                      runner="static", drafter_cuda_graph=True) == []
+        assert len(worker._inkling2_runtime) == 1
+    assert len(adapters) == 4
+    full_depth = ((1,), (0,))
+    for adapter, grid in zip(adapters, [full_depth, drafting_grid(4, 8), full_depth, full_depth], strict=True):
+        adapter.prewarm_grid.assert_called_once_with(8, *grid)
+
+
+@pytest.mark.parametrize("depths", [(R,), (1, R)])
+def test_static_prefill_uses_host_sliding_plane_indices(model, monkeypatch, depths):
+    tokens = PROMPT * 2  # longer than the tiny checkpoint's sliding window
+    expected = Inkling2Cache()
+    model.forward(tokens, depths=depths, cache=expected, pass_end=False)
+    runner = Inkling2GraphRunner(model, depths, max_len=64)
+    runner.reset()
+    # The device-side lookup table is used during decode. Reading it here
+    # would synchronize once per sliding plane on CUDA.
+    monkeypatch.delattr(runner, "sw_index")
+    runner.prefill(torch.tensor(tokens))
+    assert_planes_equal(runner.prefix.planes, expected.planes)
+
+
+def test_prefill_only_projects_the_last_prompt_token(Runner, model, monkeypatch):
+    depths = (1, 2, R)
+    expected = model.forward(PROMPT, depths=depths)
+    assert all(result.argmax.shape == (len(PROMPT),) for result in expected.readouts.values())
+    projected_rows = []
+    readout_logits = model.readout_logits
+
+    def record_head(hidden):
+        projected_rows.append(len(hidden))
+        return readout_logits(hidden)
+
+    monkeypatch.setattr(model, "readout_logits", record_head)
+    runner = Runner(model, depths, max_len=64)
+    pref = runner.prefill(torch.tensor(PROMPT))
+    first = runner.logits(pref.hidden[-1:]).argmax(-1)
+    assert first.item() == expected.readouts[R].argmax[-1].item()
+    assert projected_rows == [1]
+
+
 @pytest.mark.parametrize("stage,k,d1", SCHEDULES)
 def test_two_dimensional_schedules_reproduce_the_reference(Runner, model, stage, k, d1):
     """LoopSpec (k = 1), block drafting, promotion and forking through the real executor name the reference's
@@ -330,23 +426,6 @@ def test_the_static_runner_runs_the_passes_of_a_full_depth_schedule_ahead(model,
         assert fused.stats[name] == plain.stats[name], name
     assert fused._ahead is None
     assert_planes_equal(fused.prefix.planes, plain.prefix.planes)
-
-
-@pytest.mark.parametrize("d1", [1, 2])
-def test_stage1_that_drops_rejected_suffixes_names_the_same_tokens(Runner, model, d1):
-    """A greedy Stage 1 that drops the suffix its review rejects, instead of freezing it for the last loop,
-    names the reference's tokens and leaves the reference cache. (Whether it runs fewer rows depends on how
-    often the last loop takes a frozen token back.)"""
-    want, _ = reference_decode(model, 40)
-    result, target = run_schedule(Runner, model, want, "stage1", 4, d1, frozen_suffix=False)
-    assert result["output_ids"] == want
-    assert result["stats"]["frozen_created"] == 0 and target.stats["released_nodes"] > 0
-    cache = Inkling2Cache()
-    model.forward((PROMPT + want)[:target.prefix_length], depths=tuple(sorted(schedule_depths("stage1", d1, 2))),
-                  cache=cache, pass_end=False)
-    assert_planes_equal(target.prefix.planes, cache.planes)
-    with pytest.raises(ValueError, match="greedy Stage 1"):
-        run_schedule(Runner, model, want, "stage2b", 4, 1, frozen_suffix=False)
 
 
 @pytest.mark.parametrize("stage,k,d1", [("stage1", 1, 1), ("stage1", 4, 1), ("stage2b", 1, 1), ("stage2b", 4, 1),
@@ -545,6 +624,35 @@ def test_every_schedule_leaves_the_bits_of_plain_decoding_with_row_kernels(kerne
                 assert torch.equal(history, other.conv[stream]), (stage, d1, key, stream)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_failed_capture_restores_the_callers_stream_and_retries():
+    runner = object.__new__(Inkling2GraphRunner)
+    runner.device = torch.device("cuda")
+    runner.use_cuda_graph = True
+    runner._graphs, runner._commit_graphs, runner._pool = {}, {}, None
+    runner.stats = dict(graph_captures=0, capture_seconds=0.0, graph_replays=0)
+
+    def square(phase, meta, width, capacity, later):
+        return meta.square()
+
+    def invalid(phase, meta, width, capacity, later):
+        if torch.cuda.is_current_stream_capturing():
+            meta[0, 0].item()  # This host read invalidates CUDA stream capture.
+        return square(phase, meta, width, capacity, later)
+
+    runner._body = invalid
+    caller = torch.cuda.Stream()
+    with torch.cuda.stream(caller):
+        with pytest.raises(RuntimeError, match="captur"):
+            runner._run("core", 256, False, torch.tensor([[4]]).numpy(), 2)
+        assert torch.cuda.current_stream() == caller
+        assert runner._pool is None and not runner._graphs and not runner._commit_graphs
+        assert runner.stats["graph_captures"] == runner.stats["graph_replays"] == 0
+        runner._body = square
+        assert runner._run("core", 256, False, torch.tensor([[5]]).numpy(), 2).item() == 25
+    assert runner.stats["graph_captures"] == 1 and runner.stats["graph_replays"] == 1
+
+
 def test_the_attention_split_of_a_position_does_not_depend_on_the_committed_length():
     """A block and plain decoding commit different lengths before the same query, so the split of a full
     layer's keys must group a position's tiles alike under the prefix bucket of either: tile t in program
@@ -640,3 +748,77 @@ def test_guards(Runner, model):
         target.advance_nodes([3], [0])  # a sibling of the committed node is stale
     target.release([3])
     assert not target.nodes and target.prefix_length == len(PROMPT) + 2
+
+
+@pytest.mark.parametrize("Runner", [Inkling2TreeRunner, Inkling2BatchRunner, Inkling2GraphRunner])
+def test_register_invalid_token_preserves_the_live_tree_and_slots(model, Runner):
+    runner = Runner(model, {R}, max_len=64)
+    runner.prefill(torch.tensor(PROMPT))
+    runner.register_many([(1, None, 3)])
+    free = list(runner.free) if hasattr(runner, "free") else None
+    position = runner.slot_pos.clone() if hasattr(runner, "slot_pos") else None
+    counts = dict(runner.stats)
+    with pytest.raises((TypeError, ValueError)):
+        runner.register_many([(2, 1, 4), (3, 2, None)])
+    assert set(runner.nodes) == {1}
+    assert not runner.nodes[1].children and runner.stats == counts
+    if free is not None:
+        assert runner.free == free and torch.equal(runner.slot_pos, position)
+
+
+@pytest.mark.parametrize("Runner", [Inkling2BatchRunner, Inkling2GraphRunner])
+def test_registered_positions_share_storage_and_follow_slot_reuse(model, Runner):
+    runner = Runner(model, {R}, max_len=64)
+    runner.prefill(torch.tensor(PROMPT))
+    storage = runner.slot_pos.data_ptr()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        runner.register_many([(1, None, 3), (2, 1, 4), (3, 1, 5)])
+    assert sum(e.count for e in profile.key_averages() if e.key == "aten::index_copy_") == 1
+    positions = [runner.slot_pos[runner.nodes[i].slot].item() for i in (1, 2, 3)]
+    assert positions == [len(PROMPT), len(PROMPT) + 1, len(PROMPT) + 1]
+    runner.release([3])
+    runner.register_many([(4, 2, 6), (5, 4, 7)])
+    runner.register_many([])
+    assert runner.slot_pos.data_ptr() == storage
+    positions = [runner.slot_pos[runner.nodes[i].slot].item() for i in (4, 5)]
+    assert positions == [len(PROMPT) + 2, len(PROMPT) + 3]
+
+
+
+@pytest.mark.parametrize("Runner", [Inkling2BatchRunner, Inkling2GraphRunner])
+def test_retry_registration_after_failed_capacity_growth(model, Runner, monkeypatch):
+    runner = Runner(model, {R}, max_len=64, max_nodes=1)
+    runner.prefill(torch.tensor(PROMPT))
+    runner.register_many([(1, None, 3)])
+    free = list(runner.free)
+    counts = dict(runner.stats)
+
+    def fail_growth(_):
+        raise RuntimeError("fixture growth failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_grow", fail_growth)
+        with pytest.raises(RuntimeError, match="fixture growth failure"):
+            runner.register_many([(2, 1, 4), (3, 2, 5)])
+    assert set(runner.nodes) == {1} and not runner.nodes[1].children
+    assert runner.free == free and runner.stats == counts
+    runner.register_many([(2, 1, 4), (3, 2, 5)])
+    assert runner.nodes[1].children == {2} and runner.nodes[2].children == {3}
+
+def test_coda_reuses_equal_row_buffers_only_for_the_finalized_worker(model, monkeypatch):
+    runner = Inkling2GraphRunner(model, {1, 3}, max_len=64)
+    hidden = torch.randn(4, model.config.hidden_size, dtype=torch.float32)
+    monkeypatch.setattr(runner, "row_kernels", True)
+    monkeypatch.setattr(runner, "raw_logits", lambda rows: rows[:, :7] * 3)
+    owned = runner.logits(hidden)
+    assert runner._coda_buffers is None
+    assert torch.equal(runner._coda_logits(hidden), owned)
+    runner._coda_buffers = {}
+    first = runner._coda_logits(hidden)
+    assert torch.equal(first, owned)
+    smaller = runner._coda_logits(hidden[:1]).clone()
+    second = runner._coda_logits(-hidden)
+    assert first.data_ptr() == second.data_ptr() and first.data_ptr() != owned.data_ptr()
+    assert torch.equal(second, runner.logits(-hidden)) and torch.equal(smaller, owned[:1])
+    monkeypatch.setattr(runner, "logits", lambda rows: rows[:, :2] + 11)
+    assert torch.equal(runner._coda_logits(hidden), hidden[:, :2] + 11)

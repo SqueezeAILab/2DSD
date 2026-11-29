@@ -6,8 +6,8 @@ revision and lists the paper's shared-KV (W64) targets and drafters as plain rep
 Dory shares without adaptation: its W64 target is its pinned checkpoint, run with configuration
 overrides (vllm.v1.spec_decode.twodsd.dory_kv_policy), so both variants resolve to that checkpoint.
 Inkling2 runs per-loop KV only: its one target is the original checkpoint. The variable-loop checkpoint
-has a DSpark drafter (`dspark_drafters`); Inkling-2-Mini has none yet, so a run names a drafter itself or
-uses block size one.
+has DFlash-2 (its default), DSpark and DFlash drafters; Inkling-2-Mini has none, so a run names a drafter
+itself or uses block size one.
 """
 from __future__ import annotations
 
@@ -74,17 +74,18 @@ def pinned(name, variant="original"):
     return _pin(e.get("w64"))
 
 
-DRAFTER_KINDS = ("dflash", "dspark")
+DRAFTER_TYPES = ("dflash", "dspark", "dflash2")
 
 
-def pinned_drafter(name, variant, kind="dflash"):
+def pinned_drafter(name, variant, drafter_type="dflash"):
     """(repo_id, revision) of the drafter of a registry target, or None for a model without one.
 
-    `kind` "dflash" names the entry's `drafters` (the paper's), "dspark" its `dspark_drafters`. A run that
-    names no kind takes the first of the two that the model has (`serving`)."""
-    if kind not in DRAFTER_KINDS:
-        raise ValueError(f"unknown drafter kind {kind!r}; choose from {', '.join(DRAFTER_KINDS)}")
-    key = "drafters" if kind == "dflash" else f"{kind}_drafters"
+    `drafter_type` "dflash" names the entry's `drafters` (the paper's), "dspark" its `dspark_drafters` and
+    "dflash2" its `dflash2_drafters`. A run that names no type takes the entry's `default_drafter_type`, or
+    the first of them that the model has (`serving`)."""
+    if drafter_type not in DRAFTER_TYPES:
+        raise ValueError(f"unknown drafter type {drafter_type!r}; choose from {', '.join(DRAFTER_TYPES)}")
+    key = "drafters" if drafter_type == "dflash" else f"{drafter_type}_drafters"
     return _pin((entry(name).get(key) or {}).get(variant))
 
 
@@ -93,7 +94,7 @@ KV_POLICIES = {"w64": "w64", "original": "native"}
 
 
 def serving(spec, target=None, *, revision=None, drafter=None, kv_policy=None, with_drafter=True,
-            drafter_kind=None):
+            drafter_type=None):
     """Target, revision, drafter and KV policy that scripts/generate.py and scripts/benchmark.py run.
 
     A registry name runs its `target` (``"w64"`` by default, or ``"original"``): the target's
@@ -110,10 +111,10 @@ def serving(spec, target=None, *, revision=None, drafter=None, kv_policy=None, w
     spec = str(spec)
     if not with_drafter:
         drafter = None
-    if drafter_kind is not None and (drafter is not None or spec not in _registry()):
-        # An export's own config.json says what it is; the kind only chooses among a registry name's drafters.
-        raise ValueError("--drafter-kind chooses a registry name's drafter; with --drafter or a model outside "
-                         "the registry the export itself tells its kind")
+    if drafter_type is not None and (drafter is not None or spec not in _registry()):
+        # The type only chooses among a registry name's drafters.
+        raise ValueError("--drafter-type chooses a registry name's drafter; with --drafter or a model outside "
+                         "the registry the type is read from the drafter's config.json file")
     if spec not in _registry():
         if target is not None:
             raise ValueError(f"--target applies to registry names ({', '.join(names())}), not {spec!r}; "
@@ -133,11 +134,12 @@ def serving(spec, target=None, *, revision=None, drafter=None, kv_policy=None, w
     elif kv_policy is not None:
         raise ValueError(f"--kv-policy applies to Dory only, not {spec}")
     if drafter is None and with_drafter:
-        # Without a kind: the paper's DFlash drafter, or the DSpark one of a model that has no other (Inkling2).
-        kinds = (drafter_kind,) if drafter_kind else DRAFTER_KINDS
-        pin_drafter = next((pin for pin in (pinned_drafter(spec, target, kind) for kind in kinds) if pin), None)
+        # Keep an existing public default stable as additional exports are published.
+        selected = drafter_type or entry(spec).get("default_drafter_type")
+        types = (selected,) if selected else DRAFTER_TYPES
+        pin_drafter = next((pin for pin in (pinned_drafter(spec, target, t) for t in types) if pin), None)
         if pin_drafter is None:
-            what = "drafter" if drafter_kind in (None, "dflash") else f"{drafter_kind} drafter"
+            what = "drafter" if drafter_type in (None, "dflash") else f"{drafter_type} drafter"
             raise ValueError(f"{spec} has no published {what} for its {target} target in configs/models.json; "
                              "pass --drafter, or --block-size 1 to run without a drafter")
         drafter = "@".join(x for x in pin_drafter if x)

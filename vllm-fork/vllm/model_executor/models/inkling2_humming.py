@@ -4,8 +4,8 @@
 
 The served Hopper path (vLLM PR #69028, vllm/models/inkling2/nvidia/ops/moe_sm90.py,
 HummingExperts) multiplies BF16 activations with the checkpoint's packed NVFP4 /
-MXFP8 expert weights: nothing is dequantized ahead, so Mini's experts take 18 GiB
-instead of 49 GiB and a call reads 4 or 8 MB per routed expert instead of 16 MB.
+MXFP8 expert weights. Mini's routed experts occupy 14.6 GiB in the packed
+checkpoint and 45.6 GiB when dequantized to BF16 before inference.
 The kernels run in Humming's batch-invariant mode without stream-K, as served.
 
 It needs humming-kernels >= 0.1.20 (humming.forward, humming.transform); the

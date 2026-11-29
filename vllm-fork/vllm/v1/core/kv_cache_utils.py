@@ -2125,6 +2125,23 @@ def get_kv_cache_configs(
             vllm_config, projected_groups_per_worker, available_memory
         )
 
+    if (
+        vllm_config.cache_config.fit_kv_cache_to_single_request
+        and override is None
+        and len(projected_groups_per_worker) == 1
+        and vllm_config.scheduler_config.max_num_seqs == 1
+        and not vllm_config.cache_config.enable_prefix_caching
+        and not vllm_config.scheduler_config.watermark
+        and vllm_config.speculative_config is None
+        and vllm_config.kv_transfer_config is None
+        and projected_groups_per_worker[0]
+    ):
+        groups = projected_groups_per_worker[0]
+        request_bytes = _max_memory_usage_bytes_from_groups(vllm_config, groups)
+        # BlockPool reserves one physical block as the null block.
+        pool_bytes = request_bytes + _pool_bytes_per_block(vllm_config, groups)
+        available_memory = [min(available_memory[0], pool_bytes)]
+
     # Check if the available memory is enough per worker.
     for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
         if not groups:

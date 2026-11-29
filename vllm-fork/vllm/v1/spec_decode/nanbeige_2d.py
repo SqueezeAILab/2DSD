@@ -6,9 +6,6 @@ With two loops there is no deeper readout, so 2DSD runs Stage 1 (early review
 at loop 1 plus block drafting); k=1 is depth-axis speculation (LoopSpec d1).
 """
 
-import json
-from pathlib import Path
-
 import torch
 
 from .looped_2d_finalized import FinalizedTreeExecutor
@@ -44,6 +41,8 @@ def run_nanbeige_finalized(
     top_p=1.0,
     proposal_top_p=None,
     compact_shared_prefix=True,
+    resources=None,
+    keep_per_call=True,
 ):
     """Run Stage 1 or its k1 LoopSpec boundary on a loaded native R2 target.
 
@@ -53,8 +52,10 @@ def run_nanbeige_finalized(
     (greedy, or sampling with temperature > 0, optional top_p < 1 and a per-request
     "seed"), using a private full-precision prefix KV allocation.
     """
-    from vllm.model_executor.models.nanbeige_2d import NativeNanbeigeTreeRunner
+    from vllm.model_executor.models.nanbeige_2d import NativeNanbeigeTreeRunner, NativeNanbeigeVisitRunner
+    from vllm.v1.spec_decode.looped_dflash_config import read_drafter_config
     from vllm.model_executor.models.looped_kv import check_tree_window
+    from vllm.v1.spec_decode.looped_worker_resources import WorkerResources
     from vllm.v1.spec_decode.looped_dflash_context import (
         ContextDFlashAdapter,
         drafting_grid,
@@ -67,19 +68,28 @@ def run_nanbeige_finalized(
         return []
     if k > 1 and not drafter_export:
         raise ValueError("Nanbeige blocks larger than one require a drafter export")
-    layers, input_format = None, None
+    model = worker.model_runner.get_model()
+    layers, input_format, visits = None, None, None
     if drafter_export and k > 1:
-        config = json.loads((Path(drafter_export) / "config.json").read_text())
+        config = read_drafter_config(drafter_export)
         metadata = config["loopedtf_drafter"]
-        layers = metadata["feature_layers_per_loop"]
+        visits = metadata.get("unrolled_target_layers")
+        if visits is not None:
+            if config["hidden_size"] != model.config.hidden_size or config["vocab_size"] != model.config.vocab_size:
+                raise ValueError("Native DSpark vocabulary or hidden size disagrees with the Nanbeige target")
+        else:
+            layers = metadata["feature_layers_per_loop"]
         input_format = metadata.get("input_format")
         if input_format != "loop-context":
             raise ValueError("2DSD drafters use the loop-context input format")
-    model = worker.model_runner.get_model()
     policy = getattr(model.config, "loopedtf_kv_policy", None) or "full"
     check_tree_window(model.config, k)
-    runner = NativeNanbeigeTreeRunner(
-        model, max_model_len, max_nodes=initial_capacity, feat_layers=layers,
+    resources = resources if resources is not None else WorkerResources()
+    runner = resources.get(
+        "runner", NativeNanbeigeVisitRunner if visits is not None else NativeNanbeigeTreeRunner,
+        model, max_model_len, max_nodes=initial_capacity,
+        **({"visits": visits, "num_target_layers": metadata["num_target_layers"]} if visits is not None
+           else {"feat_layers": layers}),
         use_cuda_graph=use_cuda_graph, max_graph_shapes=128,
         use_fused_norm=use_fused_norm, use_fused_rope=use_fused_rope,
         compact_shared_prefix=compact_shared_prefix,
@@ -88,15 +98,18 @@ def run_nanbeige_finalized(
     executor = None
     try:
         if k > 1:
-            adapter = ContextDFlashAdapter.from_export(
+            adapter = resources.get(
+                "drafter", ContextDFlashAdapter.from_export,
                 drafter_export, embed=runner.embed, lm_head=runner.logits,
                 max_len=max_model_len, device=runner.device, dtype=runner.dtype,
                 use_cuda_graph=use_cuda_graph and context_cuda_graph is not False,
                 batched_graph_min_calls=context_graph_min_calls,
+                ordinary_dflash_grid=context_graph_grid,
             )
         executor = FinalizedTreeExecutor(
             runner, adapter, k=k, stage="stage1", d1=1, record_trace=record_trace,
             temperature=temperature, top_p=top_p, proposal_top_p=proposal_top_p,
+            keep_per_call=keep_per_call,
         )
 
         def generate(request):
@@ -105,12 +118,12 @@ def run_nanbeige_finalized(
                 request.get("eos_token_ids", []), seed=request.get("seed"),
             )
 
-        prewarm = runner.prewarm_graphs(
+        prewarm = resources.prewarm("target_graphs", runner.prewarm_graphs,
             min(initial_capacity, 16) if prewarm_tree_graphs else 0
         )
-        prewarm["scope"] = "once_per_rpc_before_measured_requests"
         drafter_prewarm = (
-            adapter.prewarm_grid(k, *drafting_grid(runner.R, k))
+            resources.prewarm("draft_graphs", adapter.prewarm_grid, k,
+                              *drafting_grid(runner.R, k, full_depth_only=d1 == runner.R))
             # The padded grid reads the masks after the anchor; a DSpark drafter
             # whose anchor slot predicts drafts on the layout path.
             if context_graph_grid and adapter is not None and adapter.first_slot == 1
@@ -162,6 +175,8 @@ def run_nanbeige_finalized(
                 target_fa_version=getattr(runner.prefix, "fa_version", None),
                 drafter_fa_version=getattr(adapter, "fa_version", None),
                 drafter_input_format=input_format,
+                **({"drafter_target_layer_ids": list(visits),
+                    "shallow_feature_pass": "most recently completed pass"} if visits is not None else {}),
                 cuda_graph=runner.use_cuda_graph,
                 context_cuda_graph=bool(adapter and adapter.use_cuda_graph),
                 context_graph_min_calls=(

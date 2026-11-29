@@ -37,11 +37,68 @@ class Worker(TwoDSDWorkerExtension):
 
 
 class WorkerExtension(unittest.TestCase):
+    def test_persistent_workers_reuse_only_compatible_runtime_and_discard_failures(self):
+        worker = Worker("ouro")
+        model = worker.model_runner.get_model()
+        worker.model_runner.get_model = lambda: model
+        calls = []
+
+        def run(_worker, requests, *, resources, result_callback, **options):
+            runner = resources.get("runner", object)
+            prewarm = resources.prewarm("target", lambda: {"enabled": True})
+            calls.append((runner, bool(prewarm.get("reused"))))
+            if requests[0]["prompt_ids"] == [0]:
+                raise ValueError("bad request")
+            fake_run(_worker, requests, warmup=0, result_callback=result_callback)
+
+        def generate(k=8, temperature=0, keep=True, prompt=1):
+            request = dict(prompt_ids=[prompt], max_new=1, eos_token_ids=[])
+            return worker.run_2dsd([request], {"k": k, "temperature": temperature},
+                                   warmup_requests=0, keep_runtime=keep)
+
+        with patch.object(finalized, "run_ouro_finalized", run):
+            generate()
+            generate(temperature=0.6)
+            generate(k=4)
+            with self.assertRaisesRegex(ValueError, "bad request"):
+                generate(k=4, prompt=0)
+            generate(k=4, keep=False)
+            generate(k=4)
+        self.assertEqual([reused for _, reused in calls], [False, True, False, True, False, False])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertIsNot(calls[1][0], calls[2][0])
+        self.assertIsNot(calls[3][0], calls[4][0])
+        self.assertIsNot(calls[4][0], calls[5][0])
+
     def requests(self):
         return [
             {"prompt_ids": [2, 5], "max_new": 4, "eos_token_ids": [99], "metadata": {"id": "a", "benchmark": "x"}},
             {"prompt_ids": [3, 5], "max_new": 6, "eos_token_ids": [99], "metadata": {"id": "b", "benchmark": "y"}},
         ]
+
+    def test_warmups_run_on_every_call_of_a_retained_worker(self):
+        worker = Worker()
+        model = worker.model_runner.get_model()
+        worker.model_runner.get_model = lambda: model
+        prompts = self.requests()
+
+        def call(k=8, count=2, keep=True):
+            rows = worker.run_2dsd(prompts, {"k": k}, warmup_requests=count, keep_runtime=keep)
+            self.assertEqual([r["id"] for r in rows], ["a", "b"])
+            return len(worker.executed) - len(rows)
+
+        with patch.object(finalized, "run_ouro_finalized", fake_run):
+            self.assertEqual(call(), 2)
+            self.assertEqual(call(), 2)
+            self.assertEqual(call(count=3), 3)
+            self.assertEqual(call(count=0), 0)
+            self.assertEqual(call(k=4), 2)
+            self.assertEqual(call(k=4, keep=False), 2)
+            self.assertEqual(call(k=4), 2)
+            with patch.object(finalized, "run_ouro_finalized", side_effect=RuntimeError("injected")):
+                with self.assertRaisesRegex(RuntimeError, "injected"):
+                    call(k=4)
+            self.assertEqual(call(k=4), 2)
 
     def test_warmups_are_dropped_and_metadata_is_copied(self):
         worker = Worker()
@@ -55,6 +112,11 @@ class WorkerExtension(unittest.TestCase):
         self.assertEqual([r["stopped_by_eos"] for r in results], [True, False])
         self.assertEqual([r["max_new"] for r in results], [4, 6])
         self.assertNotIn("per_call", results[0]["stats"])
+        self.assertFalse(worker.options["keep_per_call"])
+        with patch.object(finalized, "run_ouro_finalized", fake_run):
+            detailed = worker.run_2dsd(self.requests(), {"k": 16}, warmup_requests=0, keep_per_call=True)
+        self.assertTrue(worker.options["keep_per_call"])
+        self.assertEqual(detailed[0]["stats"]["per_call"], [1, 2])
 
     def test_journal_receives_every_result(self):
         worker = Worker()
@@ -64,6 +126,27 @@ class WorkerExtension(unittest.TestCase):
             rows = [json.loads(line) for line in path.read_text().splitlines()]
         self.assertEqual(reply, {"requests": 2})
         self.assertEqual([r["id"] for r in rows], ["a", "b"])
+
+    def test_execution_results_take_precedence_over_request_metadata(self):
+        request = self.requests()[0]
+        metadata_stats = {"calls": 999, "per_call": ["annotation"]}
+        request["metadata"].update(run_identity="run-a", output_ids=[7], max_new=100,
+                                   stopped_by_eos=False, prefill_seconds=9, decode_seconds=10,
+                                   stats=metadata_stats)
+        worker = Worker()
+        with tempfile.TemporaryDirectory() as directory, patch.object(finalized, "run_ouro_finalized", fake_run):
+            for detailed in (False, True):
+                expected = dict(id="a", benchmark="x", run_identity="run-a", output_ids=[0, 1, 2, 99],
+                                max_new=4, stopped_by_eos=True, prefill_seconds=0.1, decode_seconds=1.0,
+                                stats={"calls": 3, **({"per_call": [1, 2]} if detailed else {})})
+                options = dict(warmup_requests=1, keep_per_call=detailed)
+                with self.subTest(detailed=detailed):
+                    self.assertEqual(worker.run_2dsd([request], {}, **options), [expected])
+                    path = Path(directory) / f"{detailed}.jsonl"
+                    self.assertEqual(worker.run_2dsd([request], {}, journal_path=str(path), **options),
+                                     {"requests": 1})
+                    self.assertEqual(json.loads(path.read_text()), expected)
+                    self.assertEqual(metadata_stats, {"calls": 999, "per_call": ["annotation"]})
 
     def test_nanbeige_drops_second_readout_options(self):
         import vllm.v1.spec_decode.nanbeige_2d as nanbeige
@@ -99,7 +182,7 @@ class WorkerExtension(unittest.TestCase):
                       patch.object(inkling2, "run_inkling2_finalized", fake_run)):
                     results = worker.run_2dsd(self.requests(), options, warmup_requests=0)
                 self.assertEqual([r["id"] for r in results], ["a", "b"])
-                self.assertEqual(worker.options, dict(options, loops=3))  # the schedule and R as resolved
+                self.assertEqual(worker.options, dict(options, loops=3, keep_per_call=False))  # the schedule and R as resolved
 
     def test_inkling2_schedule_must_fit_the_passes_of_its_config(self):
         """Guards against an assumed R = 4: (2, 3) is a Stage 2 schedule at four passes but not at Mini's
@@ -115,7 +198,7 @@ class WorkerExtension(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"d1 < d2 < R \(R = 3\)"):
             run(three)
         four = Worker("inkling2_loop", text_config={"loop_config": dict(MINI_LOOP, num_passes=4)})
-        self.assertEqual(run(four), dict(options, loops=4))
+        self.assertEqual(run(four), dict(options, loops=4, keep_per_call=False))
         # At two passes there is no Stage 2 (as on Nanbeige): the preset is rejected, Stage 1 is not.
         two = Worker("inkling2_loop", text_config={"loop_config": dict(MINI_LOOP, num_passes=2)})
         with self.assertRaisesRegex(ValueError, r"d1 < d2 < R \(R = 2\)"):
@@ -139,6 +222,7 @@ class WorkerExtension(unittest.TestCase):
 class GenerateRequests(unittest.TestCase):
     def engine(self):
         engine = TwoDSD.__new__(TwoDSD)
+        engine.model_type = "ouro"
         engine.options = dict(preset("ouro"), drafter_export="d", max_model_len=32, initial_capacity=256,
                               stage2_gate="argmax")
         engine.tokenizer = SimpleNamespace(encode=lambda text: [7] * len(text))
@@ -169,6 +253,31 @@ class GenerateRequests(unittest.TestCase):
             {"temperature": 0.6, "top_p": 0.95, "proposal_top_p": 1.0},
         )
 
+    def test_invalid_generation_batch_never_reaches_the_worker(self):
+        engine, calls = self.engine()
+        for family in ("ouro", "nanbeige", "dory", "inkling2_loop"):
+            engine.model_type = family
+            for prompts, options in (
+                ([[1]], {"max_total_tokens": 0}),
+                ([[1], []], {"max_new_tokens": 1}),
+                ([[1], [2]], {"max_new_tokens": [1, 0]}),
+                ([[1], [2]], {"max_new_tokens": [1, 32]}),
+                ([[1], [2]], {"max_new_tokens": [1, 2.5]}),
+                ([[1]], {"temperature": -1}), ([[1]], {"temperature": float("nan")}),
+                ([[1]], {"temperature": float("inf")}),
+                ([[1]], {"temperature": 0.5, "top_p": float("nan")}),
+                ([[1]], {"temperature": 0.5, "proposal_top_p": 0}),
+            ):
+                with self.subTest(family=family, options=options), self.assertRaises(ValueError):
+                    engine.generate(prompts, **options)
+        self.assertEqual(calls, [])
+
+    def test_new_token_budget_overrides_total_and_greedy_ignores_top_p(self):
+        engine, calls = self.engine()
+        engine.generate(["ab"], max_new_tokens=30, max_total_tokens=0, temperature=0, top_p=0.25)
+        self.assertEqual(calls[0]["requests"][0]["max_new"], 30)
+        self.assertNotIn("top_p", calls[0]["options"])
+
     def test_inkling2_requests_end_at_its_end_of_sampling_token_only(self):
         """The Inkling2 EOS list is fixed to [200006]: no config, generation config or tokenizer is read
         (this engine has none), so <|end_message|> between its blocks can never stop a request."""
@@ -177,6 +286,48 @@ class GenerateRequests(unittest.TestCase):
         engine.model_type = "inkling2_loop"
         engine.generate([[1, 2]])
         self.assertEqual(calls[0]["requests"][0]["eos_token_ids"], [200006])
+
+    def test_reuse_checkpoint_eos_without_reopening_the_hub(self):
+        engine = TwoDSD.__new__(TwoDSD)
+        engine.model, engine.revision, engine.model_type = "org/test", "pinned", "dory"
+        hf = SimpleNamespace(eos_token_id=3)
+        hf.get_text_config = lambda **kwargs: hf
+        config = SimpleNamespace(hf_config=hf, generation_config="vllm", hf_config_path=None)
+        proc = SimpleNamespace(generation_config_fields={"eos_token_id": [2, 11]})
+        engine.llm = SimpleNamespace(llm_engine=SimpleNamespace(model_config=config, input_processor=proc))
+        engine.tokenizer = SimpleNamespace(eos_token_id=2)
+        with patch("transformers.GenerationConfig.from_pretrained") as read:
+            self.assertEqual(engine.eos_token_ids(), [2, 3, 11])
+            proc.generation_config_fields.clear()
+            self.assertEqual(engine.eos_token_ids(), [2, 3])
+            read.assert_not_called()
+            read.return_value.eos_token_id = 7
+            config.generation_config = "custom/path"
+            self.assertEqual(engine.eos_token_ids(), [2, 3, 7])
+            read.assert_called_once_with("org/test", revision="pinned")
+            config.generation_config = "auto"
+            hf.get_text_config = lambda **kwargs: object()
+            read.side_effect = OSError("missing checkpoint generation config")
+            self.assertEqual(engine.eos_token_ids(), [2, 3])
+
+    def test_graph_capture_on_demand_is_explicit(self):
+        engine, calls = self.engine()
+        engine.model_type = "dory"
+        engine.generate([[1, 2]])
+        engine.generate([[1, 2]], prewarm_tree_graphs=False)
+        self.assertNotIn("prewarm_tree_graphs", calls[0]["options"])
+        self.assertIs(calls[1]["options"]["prewarm_tree_graphs"], False)
+        engine.model_type = "inkling2_loop"
+        with self.assertRaisesRegex(ValueError, "captures its target graphs on demand"):
+            engine.generate([[1, 2]], prewarm_tree_graphs=True)
+
+    def test_inkling2_warms_up_like_the_other_families(self):
+        engine, calls = self.engine()
+        engine.model_type = "inkling2_loop"
+        engine.generate([[1, 2]])
+        self.assertEqual(calls[0]["warmup_requests"], 2)
+        engine.generate([[1, 2]], warmup_requests=0)
+        self.assertEqual(calls[1]["warmup_requests"], 0)
 
 
 class EngineOptions(unittest.TestCase):
@@ -281,14 +432,15 @@ class EngineOptions(unittest.TestCase):
             self.assertEqual(inkling2_expert_backend(inkling2_runtime({"experts": "packed"})), "eager")
 
     def test_inkling2_tells_a_gpu_run_that_falls_off_the_measured_expert_path(self):
-        """Without a recent Humming a default GPU run takes dense experts (half the speed, 49 GiB) and a
+        """Without a recent Humming a default GPU run takes dense experts (45.6 GiB) and a
         packed one loses its CUDA graphs: the engine says so. A run that asked for dense experts, another
         runner, the reference arithmetic or a CPU chose its path and is told nothing."""
         from vllm.model_executor.models import inkling2_humming
         from vllm.v1.spec_decode.twodsd import inkling2_slow_path
 
         with patch.object(inkling2_humming, "available", return_value=False):
-            self.assertIn("dense experts take 49 GiB", inkling2_slow_path({}))
+            self.assertIn("dense routed experts use 45.6 GiB", inkling2_slow_path({}))
+            self.assertIn("scripts/inkling-python", inkling2_slow_path({}))
             self.assertIn("no CUDA graphs", inkling2_slow_path({"experts": "packed"}))
             for chosen in ({"experts": "dense"}, {"runner": "batched"}, {"tensor_cores": False}, {"device": "cpu"}):
                 with self.subTest(chosen=chosen):
@@ -361,7 +513,7 @@ class EngineOptions(unittest.TestCase):
                         check_block_size(drafter, block)
                     else:
                         with self.assertRaisesRegex(ValueError, "exceeds the drafter's"):
-                            TwoDSD(inkling, drafter, block_size=block, drafter_of_other_target=True)
+                            TwoDSD(inkling, drafter, block_size=block)
             self.assertNotIn("VLLM_USE_V2_MODEL_RUNNER", os.environ)
 
 
@@ -412,6 +564,36 @@ class Inkling2EndToEnd(unittest.TestCase):
                 self.assertEqual(result["settings"]["num_loops"], 3)
                 self.assertEqual(result["settings"]["kv_policy"], "full")
         self.assertEqual(self.generate(stage="stage1", d1=3)["settings"]["control"], "autoregressive")
+
+    def test_hub_heads_are_checked_before_downloading_the_inkling_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            revision = "a" * 40
+            config_dir = Path(tmp) / revision
+            config_dir.mkdir()
+            config_path = config_dir / "config.json"
+            config_path.write_bytes((Path(self.model) / "config.json").read_bytes())
+            target, head = "org/inkling", "org/head"
+            with (patch("huggingface_hub.hf_hub_download", return_value=str(config_path)) as config,
+                  patch("huggingface_hub.snapshot_download", side_effect=FileNotFoundError) as snapshot):
+                with self.assertRaises(FileNotFoundError):
+                    TwoDSD(target, head + "@export", revision="release", device="cpu")
+                config.assert_called_once_with(target, "config.json", revision="release")
+                snapshot.assert_called_once_with(head, revision="export")
+
+                export = Path(tmp) / "incompatible"
+                export.mkdir()
+                (export / "config.json").write_text(json.dumps({"loopedtf_drafter": {"target_config_sha256": "bad"}}))
+                snapshot.reset_mock()
+                with self.assertRaisesRegex(ValueError, "trained against"):
+                    TwoDSD(target, str(export), revision="release", device="cpu")
+                snapshot.assert_not_called()
+
+            with (patch("huggingface_hub.hf_hub_download", return_value=str(config_path)) as config,
+                  patch("huggingface_hub.snapshot_download", return_value=self.model) as snapshot):
+                result = self.generate(target, plain=True, revision="release")
+            self.assertEqual(result["output_ids"], self.want)
+            config.assert_called_once_with(target, "config.json", revision="release")
+            snapshot.assert_called_once_with(target, revision=revision)
 
     def test_a_variable_loop_checkpoint_runs_another_number_of_passes(self):
         """loops = 4 on a variable-loop checkpoint of three passes: plain decoding names the tokens of the
@@ -465,3 +647,13 @@ class Inkling2EndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_native_dspark_block_can_include_the_anchor_prediction(tmp_path):
+    from vllm.v1.spec_decode.twodsd import drafter_block_limit
+
+    path = tmp_path / "config.json"
+    path.write_text('{"architectures":["Qwen3DSparkModel"],"block_size":7}')
+    assert drafter_block_limit(tmp_path) == 8
+    path.write_text('{"architectures":["Qwen3DSparkModel"],"block_size":7,"sample_from_anchor":false}')
+    assert drafter_block_limit(tmp_path) == 7

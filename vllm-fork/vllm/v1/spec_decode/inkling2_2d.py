@@ -25,9 +25,7 @@ from vllm.v1.spec_decode.looped_2d_finalized import FinalizedTreeExecutor
 from vllm.v1.spec_decode.looped_dflash_context import ContextDFlashAdapter, drafting_grid
 
 
-# Sampling with top-p: the cut of a target row is read from this many of its most probable tokens. A sort
-# of the 200,058-token vocabulary for the rows of a call cost more than the rest of the executor's work
-# on the call; a row that spreads top_p over more tokens than this still takes the sort.
+# Bound the vocabulary work on shallow proposals. Final-depth verification uses vLLM's full sort.
 NUCLEUS_WIDTH = 256
 
 
@@ -56,13 +54,61 @@ def _expert_backend(path, model, runner):
     return "eager"
 
 
-def read_draft_vocabulary(path, vocab_size):
-    """The sorted token ids of a drafting vocabulary file ({"ids": [...]}), checked on the host: integers
-    of the served vocabulary, before any of them indexes a tensor on the device."""
-    ids = json.loads(Path(path).read_text()).get("ids")
-    if not isinstance(ids, list) or not ids or any(type(i) is not int or not 0 <= i < vocab_size for i in ids):
-        raise ValueError(f"{path}: a drafting vocabulary lists token ids, integers in [0, {vocab_size})")
-    return sorted(set(ids))
+def _build_runtime(model, target_path, drafter_export, k, depths, max_model_len, initial_capacity,
+                   loops, kv_window, drafter_cuda_graph):
+    """Resources owned by an Inkling engine across sequential generate calls."""
+    metadata = {}
+    feature_layers = []
+    final_feature = False
+    if k > 1:
+        metadata = json.loads((Path(drafter_export) / "config.json").read_text())[
+            "loopedtf_drafter"
+        ]
+        if metadata.get("input_format") != "loop-context":
+            raise ValueError("Inkling2 drafts with its loop-context drafter")
+        # The runner hands the drafter the features it was trained on: the inputs
+        # of these layers; num_hidden_layers at the end stands for the depth's
+        # final-norm state.
+        feature_layers = list(metadata["feature_layers_per_loop"])
+        final_feature = feature_layers[-1] == model.config.num_hidden_layers
+        if final_feature:
+            feature_layers.pop()
+    runners = {"batched": Inkling2BatchRunner, "static": Inkling2GraphRunner,
+               "reference": Inkling2TreeRunner}
+    if target_path not in runners:
+        raise ValueError("Inkling2 runners are 'batched', 'static' and 'reference'")
+    runner = runners[target_path](
+        model,
+        depths,
+        loops=loops,
+        window=kv_window,
+        max_len=max_model_len,
+        max_nodes=initial_capacity,
+        feature_layers=feature_layers,
+        final_feature=final_feature,
+        **({"share_readout": True} if target_path == "static" else {}),
+    )
+    adapter = None
+    if k > 1:
+        # DSpark's Markov head and DFlash-2's selector correct the logits before
+        # the target's softcap.
+        corrected = metadata.get("dspark") or metadata.get("dflash2")
+        adapter = ContextDFlashAdapter.from_export(
+            drafter_export,
+            embed=runner.embed,
+            lm_head=runner.raw_logits if corrected else runner.logits,
+            max_len=runner.max_len,
+            device=runner.device,
+            dtype=torch.bfloat16 if runner.device.type == "cuda" else torch.float32,
+            use_cuda_graph=bool(drafter_cuda_graph),
+            fast_grid=bool(drafter_cuda_graph) and runner.device.type == "cuda",
+        )
+        if drafter_cuda_graph and runner.device.type == "cuda" and adapter.first_slot == 1:
+            # The padded drafting grid: every draft of the schedule replays a captured graph.
+            adapter.prewarm_grid(k, *drafting_grid(runner.R, k, full_depth_only=depths == {loops}))
+        if adapter.fc.shape[1] != runner.nf * runner.H:
+            raise ValueError("The drafter reads features of another width than the runner hands out")
+    return runner, adapter, metadata
 
 
 def run_inkling2_finalized(
@@ -86,97 +132,36 @@ def run_inkling2_finalized(
     kv_window=None,
     runner="batched",
     drafter_cuda_graph=False,
-    draft_confidence=None,
-    frozen_suffix=True,
-    draft_vocab=None,
     loops=None,
-    drafter_of_other_loops=False,
+    keep_per_call=True,
 ):
     """Generate ``requests`` in order on the worker's Inkling 2 model.
 
     ``kv_window`` enables last-loop KV sharing with that window on the
     full-attention layers of the core and the coda; ``None`` keeps per-loop KV.
     ``drafter_cuda_graph`` lets the drafter adapter capture its drafting graphs.
-    ``draft_confidence`` ends a drafted block before its first slot whose
-    confidence (a DSpark drafter's confidence head) is below that value.
-    ``frozen_suffix`` false drops the suffix that a greedy Stage 1 review
-    rejects instead of keeping it in flight for the last loop.
-    ``draft_vocab`` (a JSON file with ``ids``) restricts a DSpark drafter's
-    drafts to those tokens; it changes drafts, never outputs.
     ``loops`` is the number of passes R the target runs (default: the
     checkpoint's): the verified prefix carries the features of pass R and the
-    output is the readout of pass R. ``drafter_of_other_loops`` runs a drafter
-    that was trained at another R; it reads the same feature layers per pass.
+    output is the readout of pass R. A drafter trained at another R reads the
+    same feature layers per pass.
     """
     model = worker.model_runner.get_model().native
     loops = model.config.num_passes if loops is None else int(loops)
     validate_inkling2_schedule(k, stage, d1, d2, loops)
     if k > 1 and not drafter_export:
         raise ValueError("Inkling2 blocks larger than one require a drafter export")
-    input_format = feature_layers = None
-    final_feature = False
-    if k > 1:
-        metadata = json.loads((Path(drafter_export) / "config.json").read_text())[
-            "loopedtf_drafter"
-        ]
-        input_format = metadata.get("input_format")
-        if input_format != "loop-context":
-            raise ValueError("Inkling2 drafts with its loop-context drafter")
-        if metadata.get("target_loops") != loops and not drafter_of_other_loops:
-            raise ValueError(
-                f"The drafter was trained at R = {metadata.get('target_loops')} and "
-                f"the target runs R = {loops}: Inkling2 drafts with its loop-context "
-                "drafter at the same R (drafter_of_other_loops runs it anyway)"
-            )
-        # The runner hands the drafter the features it was trained on: the inputs
-        # of these layers; num_hidden_layers at the end stands for the depth's
-        # final-norm state.
-        feature_layers = list(metadata["feature_layers_per_loop"])
-        final_feature = feature_layers[-1] == model.config.num_hidden_layers
-        if final_feature:
-            feature_layers.pop()
-    depths = {d1, loops} if stage == "stage1" else {d1, d2, loops}
-    runners = {"batched": Inkling2BatchRunner, "static": Inkling2GraphRunner,
-               "reference": Inkling2TreeRunner}
-    if runner not in runners:
-        raise ValueError("Inkling2 runners are 'batched', 'static' and 'reference'")
     target_path = runner
-    runner = runners[runner](
-        model,
-        depths,
-        loops=loops,
-        window=kv_window,
-        max_len=max_model_len,
-        max_nodes=initial_capacity,
-        feature_layers=feature_layers,
-        final_feature=final_feature,
-    )
-    adapter = None
+    depths = frozenset({d1, loops} if stage == "stage1" else {d1, d2, loops})
+    key = (target_path, drafter_export, k, depths, max_model_len, initial_capacity, loops, kv_window,
+           drafter_cuda_graph)
+    # The public in-process worker owns one runtime. Direct worker calls retain their call-local lifetime.
+    cache = getattr(worker, "_inkling2_runtime", {})
+    if key not in cache:
+        cache.clear()  # release the previous graph/KV pool before allocating a new one
+        cache[key] = _build_runtime(model, *key)
+    runner, adapter, metadata = cache[key]
     executor = None
     try:
-        if k > 1:
-            # DSpark's Markov head adds its bias before the target's softcap.
-            adapter = ContextDFlashAdapter.from_export(
-                drafter_export,
-                embed=runner.embed,
-                lm_head=runner.raw_logits if metadata.get("dspark") else runner.logits,
-                max_len=runner.max_len,
-                device=runner.device,
-                dtype=torch.bfloat16 if runner.device.type == "cuda" else torch.float32,
-                use_cuda_graph=bool(drafter_cuda_graph),
-                fast_grid=bool(drafter_cuda_graph) and runner.device.type == "cuda",
-            )
-            if drafter_cuda_graph and runner.device.type == "cuda" and adapter.first_slot == 1:
-                # The padded drafting grid: every draft of the schedule replays a captured graph.
-                adapter.prewarm_grid(k, *drafting_grid(runner.R, k))
-            if draft_vocab is not None:
-                if not metadata.get("dspark") or not hasattr(runner, "vocabulary_logits"):
-                    raise ValueError("A drafting vocabulary needs a DSpark drafter and the static runner")
-                ids = torch.tensor(read_draft_vocabulary(draft_vocab, model.config.served_vocab_size),
-                                   dtype=torch.long, device=runner.device)
-                adapter.configure_draft_vocabulary(ids, runner.vocabulary_logits(ids))
-            if adapter.fc.shape[1] != runner.nf * runner.H:
-                raise ValueError("The drafter reads features of another width than the runner hands out")
         executor = FinalizedTreeExecutor(
             runner,
             adapter,
@@ -190,9 +175,9 @@ def run_inkling2_finalized(
             stage2_gate=stage2_gate,
             top_p=top_p,
             proposal_top_p=proposal_top_p,
-            draft_confidence=draft_confidence,
-            frozen_suffix=frozen_suffix,
+            keep_per_call=keep_per_call,
             nucleus_width=NUCLEUS_WIDTH,
+            shared_target_nucleus=temperature > 0 and model.config.is_varloop,
             prefetch=True,
         )
 
@@ -269,16 +254,18 @@ def run_inkling2_finalized(
                 readout="coda-in-call",
                 target_path=target_path,
                 precision=model.precision.name,
-                drafter_input_format=input_format,
+                drafter_input_format=metadata.get("input_format"),
                 drafter_heads=metadata.get("dspark") if k > 1 else None,
+                **(
+                    {"drafter_dflash2": metadata["dflash2"]}
+                    if k > 1 and metadata.get("dflash2")
+                    else {}
+                ),
                 **(
                     {"drafter_target_loops": metadata.get("target_loops")}
                     if k > 1 and metadata.get("target_loops") != loops
                     else {}
                 ),
-                draft_confidence=draft_confidence,
-                frozen_suffix=bool(frozen_suffix),
-                draft_vocab=None if draft_vocab is None else str(draft_vocab),
                 cuda_graph=bool(getattr(runner, "use_cuda_graph", False)),
                 # What ran, as the model and the runner report it: the measured path is
                 # Humming's expert GEMM, the row kernels and the target's CUDA graphs.

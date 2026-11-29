@@ -124,7 +124,7 @@ class Inkling2TreeRunner:
     readout depth are the inputs of ``feature_layers``: prelude layers once,
     core layers in that pass, coda layers in the coda on that pass's state
     (default ``drafter_feature_layers``). ``final_feature`` appends the depth's
-    final-norm state.
+    final-norm state. An empty layer list without that state disables features.
     """
 
     fused_readout = True
@@ -221,17 +221,22 @@ class Inkling2TreeRunner:
             layer if layer < core.start else layer + (self.R - 1) * len(core)
             for layer in self.feature_layers
         ]
-        out = self.model.forward(
+        hidden, features = self.model.prefill(
             token_ids,
             num_passes=self.R,
             depths=tuple(sorted(self.readout_depths)),
             taps=visits,
             cache=self.prefix,
-            pass_end=False,
         )
-        hidden = out.readouts[self.R].hidden
-        features = torch.cat([*(out.features[visit] for visit in visits),
-                              *([hidden] if self.final_feature else [])], -1)
+        return self._prefill_result(hidden, features, visits)
+
+    def _prefill_result(self, hidden, by_visit, visits):
+        features = None
+        if self.nf:
+            taps = [by_visit[visit] for visit in visits]
+            if self.final_feature:
+                taps.append(hidden)
+            features = torch.cat(taps, -1)
         return SimpleNamespace(hidden=hidden, features=features)
 
     def logits(self, hidden):
@@ -253,32 +258,34 @@ class Inkling2TreeRunner:
         self.max_nodes = max(self.max_nodes, int(nodes))
 
     def register_many(self, nodes):
-        """Add nodes (node id, parent id or None for the prefix, token); a
-        parent may be an earlier entry of the same call. Nothing is added
-        unless every node is valid."""
-        positions = {}
-        for node_id, parent_id, _ in nodes:
-            if node_id in self.nodes or node_id in positions:
+        """Add nodes after validating the whole batch, including parents from earlier in the batch."""
+        self._register_nodes(self._prepare_nodes(nodes))
+
+    def _prepare_nodes(self, nodes):
+        additions = {}
+        for node_id, parent_id, token in nodes:
+            if node_id in self.nodes or node_id in additions:
                 raise RuntimeError("A node is registered once")
             if parent_id is None:
                 position = self.prefix_length
-            elif parent_id in positions:
-                position = positions[parent_id] + 1
+            elif parent_id in additions:
+                position = additions[parent_id].position + 1
             else:
                 position = self.nodes[parent_id].position + 1
             if position >= self.max_len:
                 raise RuntimeError("Node position exceeds the context length")
             if self.window is not None and position - self.window >= self.prefix_length:
                 raise RuntimeError("The in-flight path exceeds the sharing window")
-            positions[node_id] = position
-        for node_id, parent_id, token in nodes:
-            self.nodes[node_id] = _Node(int(token), parent_id, positions[node_id])
-            if parent_id is not None:
-                self.nodes[parent_id].children.add(node_id)
-        self.stats["registered_nodes"] += len(nodes)
-        self.stats["peak_live_nodes"] = max(
-            self.stats["peak_live_nodes"], len(self.nodes)
-        )
+            additions[node_id] = _Node(int(token), parent_id, position)
+        return additions
+
+    def _register_nodes(self, additions):
+        self.nodes.update(additions)
+        for node_id, node in additions.items():
+            if node.parent is not None:
+                self.nodes[node.parent].children.add(node_id)
+        self.stats["registered_nodes"] += len(additions)
+        self.stats["peak_live_nodes"] = max(self.stats["peak_live_nodes"], len(self.nodes))
 
     def release(self, node_ids):
         removed = set(node_ids)
@@ -439,11 +446,12 @@ class Inkling2TreeRunner:
             blocks, partial, _ = model._layer(run, layer, depth, blocks, partial, None)
             run.store(layer, depth)
         hidden = model.readout_hidden(blocks, partial)
-        taps = [
-            node.taps[(layer, 0 if layer < self.core.start else depth)]
-            for layer in self.feature_layers
-        ]
-        node.features[depth] = torch.cat([*taps, *([hidden[0]] if self.final_feature else [])])
+        if self.nf:
+            taps = [
+                node.taps[(layer, 0 if layer < self.core.start else depth)]
+                for layer in self.feature_layers
+            ]
+            node.features[depth] = torch.cat([*taps, *([hidden[0]] if self.final_feature else [])])
         return hidden
 
     def _tap(self, node, layer, index, partial):

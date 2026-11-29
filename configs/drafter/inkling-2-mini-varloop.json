@@ -1,7 +1,8 @@
 {
-  "_comment": "DSpark drafter for the variable-loop checkpoint inkling-2-mini-varloop (thinkingmachines/TML-d24-varloop-research, R = 3 passes, per-pass KV). The recipe is that of configs/drafter/inkling-2-mini.json; the target, its traces and the drafter are this model's own (a drafter trained on Inkling-2-Mini's features is not this model's drafter). Pass --traces, --out; --micro-blocks 128 on an 80 GB card.",
+  "_comment": "Drafter for the variable-loop checkpoint inkling-2-mini-varloop (thinkingmachines/TML-d24-varloop-research, R = 3 passes, per-pass KV). As written it trains the DSpark drafter; --drafter-type dflash, dspark or dflash2 names the type. Pass --traces, --out; --micro-blocks 128 on an 80 GB card.",
   "model": "inkling-2-mini-varloop",
   "target": "original",
+  "target_tensor_cores": true,
   "drafter": [
     "dspark:5:1=0.5,2=0.25,3=0.25:dspark"
   ],

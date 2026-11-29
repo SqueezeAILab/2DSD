@@ -1,5 +1,5 @@
 {
-  "_comment": "Hugging Face repositories of each registry name. repo_id is the base model, pinned to the revision of the paper's numbers because its main branch can change the chat template or remote code; w64 is the shared-KV (W = 64) target and drafters hold the drafter of each target. Dory shares without adaptation: both of its targets are the pinned base checkpoint with configuration overrides (loops 4, kv_policy w64 or native), so it has no w64 repository, and one drafter serves both. dspark_drafters hold a model's DSpark drafters, which run when a model has no other drafter or with --drafter-kind dspark. Inkling-2-Mini runs per-loop KV only (no KV sharing, so w64 is null) and has no drafter yet: pass a drafter explicitly or run block size one. inkling-2-mini-varloop is the variable-loop checkpoint of the same architecture, tokenizer and chat template (its early passes are trained to read out), with its own DSpark drafter; it is a separate model: its traces, drafters and results are never mixed with Inkling-2-Mini's.",
+  "_comment": "Hugging Face repositories for each registry name. repo_id and revision identify the pinned base target and tokenizer. w64 identifies the shared-KV target. Dory serves both variants from its base checkpoint with configuration overrides. Inkling uses native KV and has only an original target. The drafters, dspark_drafters and dflash2_drafters maps select exports for each target variant. default_drafter_type names the drafter a run takes when a model has more than one type. Inkling-2-Mini has no registered drafter: pass --drafter or run block size one. Its variable-loop checkpoint is a separate model with its own traces and drafters.",
   "models": {
     "ouro-1.4b-thinking": {
       "repo_id": "ByteDance/Ouro-1.4B-Thinking",
@@ -59,9 +59,15 @@
       "family": "inkling2",
       "loops": 3,
       "w64": null,
-      "drafters": {},
+      "drafters": {
+        "original": "minseo25/2dsd-inkling-2-mini-varloop-dflash-drafter"
+      },
+      "default_drafter_type": "dflash2",
       "dspark_drafters": {
         "original": "minseo25/2dsd-inkling-2-mini-varloop-dspark-drafter"
+      },
+      "dflash2_drafters": {
+        "original": "minseo25/2dsd-inkling-2-mini-varloop-dflash2-drafter"
       }
     }
   }

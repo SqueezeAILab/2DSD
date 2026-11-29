@@ -426,6 +426,51 @@ class TreeAttentionCudaBehavior(unittest.TestCase):
                 self.assertEqual(rope._forward_method, inherited_dispatch)
                 runner.use_fused_rope = True
 
+    def test_rotary_tree_store_matches_native_ops_with_offset_gqa_views(self):
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.models.ouro_tree import _store_rotary_tree_queries_and_kv
+
+        rows, heads, kv_heads, dim = 5, 8, 2, 128
+        positions = torch.tensor([32767, 1, 32768, 0, 913], device="cuda")
+        slots = torch.tensor([1, -1, 23, 2, 47], device="cuda")
+        torch.manual_seed(71)
+        for dtype in (torch.bfloat16, torch.float16):
+            width = (heads + 2 * kv_heads) * dim
+            packed = torch.randn(rows, width + 11, device="cuda", dtype=dtype)
+            initial_keys = torch.randn(5, 16, kv_heads, dim, device="cuda", dtype=dtype)
+            initial_values = torch.randn_like(initial_keys)
+            scale = torch.ones(1, device="cuda", dtype=torch.float32)
+            for rotary_dim, neox in ((dim, True), (dim // 2, False)):
+                angle = torch.randn(32769, rotary_dim // 2, device="cuda")
+                cache = torch.cat((angle.cos(), angle.sin()), dim=-1).to(dtype)
+                outputs = []
+                for fused in (False, True):
+                    source = packed.clone()
+                    q, k, v = source[:, 7:7 + width].split(
+                        (heads * dim, kv_heads * dim, kv_heads * dim), dim=-1,
+                    )
+                    keys, values = initial_keys.clone(), initial_values.clone()
+                    key_bank, value_bank = keys[1:4], values[1:4]
+                    q = q.view(rows, heads, dim)
+                    k = k.view(rows, kv_heads, dim)
+                    v = v.view(rows, kv_heads, dim)
+                    if fused:
+                        _store_rotary_tree_queries_and_kv(
+                            q, k, v, positions, slots, cache,
+                            key_bank.view(-1, kv_heads, dim),
+                            value_bank.view(-1, kv_heads, dim), neox,
+                        )
+                    else:
+                        ops.rotary_embedding(
+                            positions, q.view(rows, -1), k.view(rows, -1), dim, cache, neox,
+                        )
+                        ops.reshape_and_cache_flash(
+                            k, v, key_bank, value_bank, slots, "auto", scale, scale,
+                        )
+                    outputs.append((q.clone(), keys, values))
+                for before, after in zip(*outputs):
+                    torch.testing.assert_close(before, after, rtol=0, atol=0)
+
     def test_packed_qkv_query_strides_match_contiguous_queries(self):
         from vllm.model_executor.models.ouro_tree import _ancestor_attention_merge
 

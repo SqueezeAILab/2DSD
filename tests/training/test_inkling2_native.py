@@ -408,6 +408,42 @@ def test_chunked_attention_and_chunked_logits_change_nothing(checkpoint, tokens,
         assert torch.equal(readout.argmax, full.readouts[depth].argmax) and readout.logits is None
 
 
+@pytest.mark.parametrize("depths", [(1,), (1, 3), (1, 2, 3), (2, 4, 5)])
+@pytest.mark.parametrize("serving", [False, True], ids=["teacher", "serving"])
+def test_prefill_can_move_each_completed_plane_to_the_runner(exact, tokens, depths, serving):
+    cache = Inkling2Cache()
+    passes = depths[-1]
+    final_tap = exact.config.num_hidden_layers + (passes - 1) * len(exact.config.core_layers)
+    options = dict(num_passes=passes, depths=depths, taps=range(final_tap + 1))
+    expected = exact.forward(tokens, cache=cache, **options)
+    moved = {}
+
+    def store(layer, index, plane):
+        key = layer, index
+        assert key not in moved
+        moved[key] = plane
+
+    if serving:
+        hidden, features = exact.prefill(tokens, plane_sink=store, **options)
+        assert torch.equal(hidden, expected.readouts[passes].hidden)
+    else:
+        actual = exact.forward(tokens, plane_sink=store, **options)
+        for depth in depths:
+            assert torch.equal(actual.readouts[depth].hidden, expected.readouts[depth].hidden)
+        features = actual.features
+    assert features.keys() == expected.features.keys()
+    assert all(torch.equal(feature, expected.features[visit]) for visit, feature in features.items())
+    assert moved.keys() == cache.planes.keys()
+    for key, plane in moved.items():
+        other = cache.planes[key]
+        assert plane.first == other.first
+        assert torch.equal(plane.keys, other.keys) and torch.equal(plane.values, other.values)
+        assert plane.conv.keys() == other.conv.keys()
+        assert all(torch.equal(state, other.conv[stream]) for stream, state in plane.conv.items())
+    with pytest.raises(ValueError, match="fresh prompt"):
+        (exact.prefill if serving else exact.forward)(tokens, cache=cache, plane_sink=store, **options)
+
+
 def test_prefill_and_stepwise_caches_hold_the_same_state(exact, tokens):
     """(i) Guards the carried state itself: after 28 tokens the conv inputs, keys and values that token-by-token
     decoding left in every plane are those one prefill leaves; a sliding layer keeps window - 1 = 7 keys and a

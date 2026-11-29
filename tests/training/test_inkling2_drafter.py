@@ -27,7 +27,8 @@ from speculators.models.dspark.model_definitions import ConfidenceHead, MarkovHe
 
 from training.drafter.blocks import Blocks, block_labels, build_context_inputs, context_mask_mod
 from training.drafter.data import build_packed
-from training.drafter.model import DSPARK, DepthDFlash, drafter_config, drafter_forward, dspark_loss, softcap
+from training.drafter.model import (DFLASH2, DSPARK, DepthDFlash, drafter_config, drafter_forward, dspark_loss,
+                                    softcap)
 from training.drafter.targets import Inkling2Target, native_target, target_feature_layers
 from training.drafter.data import load_traces
 from training.drafter.train import (build_optimizers, build_parser, load_resume_entry, parse_drafter, resume_entry,
@@ -188,6 +189,15 @@ class OneModelTests(unittest.TestCase):
             for other in ({"model": "inkling-2-mini-varloop"}, {"target_config_sha256": "b" * 64}):
                 with self.assertRaisesRegex(ValueError, "traces of another model"):
                     load_traces(path, 64, expect=dict(expect, **other))
+
+    def test_responses_that_end_in_repetition_train_only_on_request(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            path.write_text(json.dumps(self.row()) + "\n" + json.dumps(self.row(id="p1", degenerate=True)) + "\n")
+            docs, stats = load_traces(path, 64)
+            self.assertEqual(([d["id"] for d in docs], stats["degenerate"]), (["p0"], 1))
+            docs, stats = load_traces(path, 64, keep_degenerate=True)  # as speculators: every response trains
+            self.assertEqual(([d["id"] for d in docs], stats["degenerate"]), (["p0", "p1"], 1))
 
     def test_what_a_trace_must_say_follows_the_family(self):
         """Inkling 2 and Dory pin one checkpoint per name: its config hash, and a --target-path must be a copy
@@ -458,6 +468,237 @@ class DSparkRecipeTests(unittest.TestCase):
         self.assertEqual((single.defaults["betas"], single.defaults["weight_decay"]), ((0.9, 0.95), 0.01))
 
 
+class DFlash2RecipeTests(DSparkRecipeTests):
+    """The dflash2 recipe: speculators' DFlash-2 layers (local convolutions inside a block) and candidate selector
+    in the depth-conditioned drafter, trained with its loss. The fixture is that of the DSpark recipe; only the
+    tests below run."""
+
+    SETTINGS = {"vocab": 100, "slots": 4, "selector_rank": 6, "selector_top_k": 4, "conv_kernel": 2, "conv_group": 16}
+
+    def drafter(self, kind=None, **changes):
+        if kind != "dflash2":
+            return super().drafter(kind)
+        cfg = drafter_config(2, self.target.model.config)
+        cfg._attn_implementation = "sdpa"
+        torch.manual_seed(0)
+        drafter = DepthDFlash(cfg, 5, dflash2=dict(self.SETTINGS, **changes))
+        with torch.no_grad():
+            drafter.mask_emb.copy_(self.target.embed.weight[100].float())
+        return drafter
+
+    def states(self, drafter, blocks):
+        """Backbone states of the query rows [blocks, slots, H]."""
+        from training.drafter.blocks import build_context_inputs
+
+        inp = build_context_inputs(self.p, blocks, R, 4, chain=False)
+        mask, _ = dense_mask(self.p, blocks, R, 4)
+        position_ids = torch.cat([self.p.pos.repeat(R), inp["q_pos"]])[None]
+        hidden = drafter(self.p.feats.reshape(-1, self.p.feats.shape[-1])[None], self.target.embed(inp["q_tok"])[None],
+                         inp["q_is_mask"], position_ids, mask)[0]
+        return hidden.view(blocks.a.numel(), inp["S"], -1)
+
+    def test_the_layers_and_the_selector_are_speculators(self):
+        from speculators.models.dflash2.model_definitions import CandidateSelector, Qwen3DFlash2DecoderLayer
+
+        drafter = self.drafter("dflash2")
+        self.assertTrue(all(isinstance(layer, Qwen3DFlash2DecoderLayer) for layer in drafter.layers))
+        self.assertIsInstance(drafter.candidate_selector, CandidateSelector)
+        selector = drafter.candidate_selector
+        self.assertEqual((tuple(selector.predecessor_codebook.shape), tuple(selector.successor_codebook.shape),
+                          tuple(selector.hidden_projection.weight.shape), selector.top_k),
+                         ((100, 6), (100, 6), (6, 32), 4))
+        conv = drafter.layers[0].attention_conv
+        self.assertEqual((tuple(conv.base_kernel.shape), tuple(conv.kernel_projection.weight.shape), conv.block_size),
+                         ((2, 2, 32), (2 * 2 * 2, 32), 4))  # input and output side, two taps, two groups of 16
+        self.assertIsNone(self.drafter(None).candidate_selector)
+        self.assertEqual((DFLASH2["selector_rank"], DFLASH2["selector_top_k"], DFLASH2["conv_kernel"],
+                          DFLASH2["conv_group"], DFLASH2["selector_alpha"], DFLASH2["loss"], DFLASH2["gamma"]),
+                         (256, 16, 2, 16, 1.0, {"kl_div": 1.0}, 4.0))
+
+    def test_it_starts_as_the_dflash_drafter(self):
+        """The convolutions are the identity at initialisation (the wrapper's own initialisation of every linear
+        layer must not undo that): with a DFlash drafter's weights the backbone gives that drafter's states, so a
+        DFlash-2 drafter can start from a trained DFlash one."""
+        plain, drafter = self.drafter(None), self.drafter("dflash2")
+        for layer in drafter.layers:
+            for conv in (layer.attention_conv, layer.mlp_conv):
+                self.assertTrue(bool((conv.kernel_projection.weight == 0).all()))
+                self.assertTrue(bool((conv.base_kernel[:, 0] == 1).all() and (conv.base_kernel[:, 1] == 0).all()))
+        missing, unexpected = drafter.load_state_dict(plain.state_dict(), strict=False)
+        self.assertEqual(unexpected, [])
+        self.assertTrue(all("conv" in name or name.startswith("candidate_selector.") for name in missing))
+        with torch.no_grad(), patch.object(torch, "autocast", lambda *a, **k: nullcontext()):
+            torch.testing.assert_close(self.states(drafter, self.blocks), self.states(plain, self.blocks),
+                                       rtol=0, atol=1e-6)
+
+    def test_a_convolution_stays_inside_its_block(self):
+        """A slot reads the slot before it in its own block only: another block's rows, which lie next to it in
+        the flattened queries, do not reach it."""
+        drafter = self.drafter("dflash2")
+        torch.manual_seed(1)
+        with torch.no_grad():
+            for layer in drafter.layers:
+                for conv in (layer.attention_conv, layer.mlp_conv):
+                    conv.base_kernel.normal_()
+                    conv.kernel_projection.weight.normal_(std=0.2)
+        one = Blocks(torch.tensor([3, 5]), torch.tensor([1, 1]), torch.tensor([1, 1]), torch.tensor([4, 4]),
+                     torch.tensor([0, 0]), torch.tensor([True, True]))
+        other = Blocks(torch.tensor([4, 5]), *(getattr(one, name) for name in ("d", "lif", "k", "doc", "valid")))
+        with torch.no_grad(), patch.object(torch, "autocast", lambda *a, **k: nullcontext()):
+            first, second = self.states(drafter, one), self.states(drafter, other)
+            identity = self.states(self.drafter("dflash2"), one)
+        torch.testing.assert_close(first[1], second[1], rtol=0, atol=1e-6)  # the block at 5: untouched by its neighbour
+        self.assertGreater((first[0] - second[0]).abs().max().item(), 1e-3)
+        self.assertGreater((first - identity).abs().max().item(), 1e-3)  # the convolutions do act
+
+    def test_a_step_trains_the_backbone_the_convolutions_and_the_selector(self):
+        drafter = self.drafter("dflash2")
+        loss, metrics = self.forward(drafter, recipe="dflash2")
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(int(metrics["n_valid"]), 9)  # every drafted slot, as for dspark
+        self.assertTrue(0 <= int(metrics["unary_ok"]) <= int(metrics["recall"]) <= 9)
+        loss.backward()
+        selector, conv = drafter.candidate_selector, drafter.layers[0].attention_conv
+        for weight in (drafter.fc.weight, conv.base_kernel, conv.kernel_projection.weight,
+                       selector.hidden_projection.weight, selector.successor_codebook):
+            self.assertGreater(weight.grad.abs().sum().item(), 0)
+        # A slot's score reads the row of the trace token before it: only those predecessor rows move.
+        used = {int(token) for a in self.blocks.a.tolist() for token in self.p.input_ids[a + 1:a + 4].tolist()}
+        moved = set(selector.predecessor_codebook.grad.abs().sum(-1).nonzero().flatten().tolist())
+        self.assertEqual(moved, used)
+        with self.assertRaisesRegex(ValueError, "only the dspark recipe"):
+            self.forward(drafter, recipe="dflash2", anchor_predicts=True)
+
+    def test_every_slot_is_trained_and_acceptance_needs_the_token_among_the_candidates(self):
+        """As for dspark, the loss covers the slots after a trace token that left the argmax chain, and
+        acceptance is counted on the chain. A token counts as drafted only if the head's own top K holds it:
+        with K = 1 the selector can only confirm the head's argmax."""
+        p = copy.copy(self.p)
+        p.final_argmax = self.p.final_argmax.clone()
+        p.final_argmax[4] = (p.final_argmax[4] + 1) % 100
+        metrics = self.forward(self.drafter("dflash2"), p, recipe="dflash2")[1]
+        self.assertEqual((int(metrics["n_valid"]), int(metrics["valid"].sum())), (9, 3))
+        single = self.drafter("dflash2", selector_top_k=1)
+        metrics = self.forward(single, recipe="dflash2")[1]
+        self.assertEqual(int(metrics["recall"]), int(metrics["unary_ok"]))
+        plain = self.forward(single, recipe="ce-dpace")[1]  # the same backbone, the head's argmax
+        self.assertEqual(int((metrics["correct"] & metrics["valid"]).sum()), int(plain["correct"].sum()))
+
+    def test_the_selector_corrects_before_the_softcap(self):
+        drafter = self.drafter("dflash2")
+        with torch.no_grad():
+            drafter.candidate_selector.successor_codebook.mul_(1e4)
+        loss, _ = self.forward(drafter, recipe="dflash2")
+        self.assertTrue(torch.isfinite(loss))
+        self.assertLess(loss.item(), 60.0)  # capped scores keep the selector's cross-entropy bounded
+
+    def test_optimizers_follow_the_recipe(self):
+        args = build_parser().parse_args([])
+        drafter = self.drafter("dflash2")
+        muon, adamw = build_optimizers(drafter, "dflash2", args)
+        self.assertIsInstance(muon, torch.optim.Muon)
+        self.assertIsInstance(adamw, torch.optim.AdamW)
+        names = {id(p): n for n, p in drafter.named_parameters()}
+        group = lambda opt: {names[id(p)] for g in opt.param_groups for p in g["params"]}
+        self.assertTrue({"fc.weight", "layers.0.attention_conv.kernel_projection.weight",
+                         "candidate_selector.hidden_projection.weight"} <= group(muon))
+        self.assertTrue({"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook",
+                         "layers.0.attention_conv.base_kernel", "mask_emb"} <= group(adamw))
+        self.assertEqual(group(muon) | group(adamw), set(names.values()))
+        self.assertEqual(parse_drafter("d2:5:1=0.5,3=0.5:dflash2")[3], "dflash2")
+        self.assertEqual((args.selector_rank, args.selector_top_k, args.conv_kernel_size, args.conv_group_size),
+                         (256, 16, 2, 16))
+        # speculators' values for dflash2, not the run's (those of the config's DFlash drafter): both rates 1e-3.
+        self.assertEqual((muon.defaults["lr"], muon.defaults["momentum"], muon.defaults["weight_decay"]),
+                         (1e-3, 0.95, 0.1))
+        self.assertEqual((adamw.defaults["lr"], adamw.defaults["weight_decay"], adamw.defaults["betas"]),
+                         (1e-3, 0.01, (0.9, 0.999)))
+
+    def test_the_recipe_brings_its_rates_and_schedule_unless_the_command_line_names_them(self):
+        """A config file's lr and warm-up are those of its DFlash drafter. A dflash2 drafter trains at
+        speculators' 1e-3 with a linear fall after 1% of the steps; a flag on the command line (an abbreviation
+        too) replaces the recipe's value, and the other recipes keep the run's. The block is the run's."""
+        from training.common.cli import flags_given, parse_with_config
+        from training.drafter.train import lr_shape, recipe_value, run_block_length, run_epochs
+
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / "config.json"
+            config.write_text(json.dumps({"k_max": 16, "lr": 6e-4, "warmup": 0.04}))
+            argv = ["--config", str(config)]
+            parser = build_parser()
+            args, given = parse_with_config(parser, argv), flags_given(parser, argv)
+            self.assertEqual(given, {"config"})
+            self.assertEqual((args.k_max, args.lr), (16, 6e-4))
+            self.assertEqual([recipe_value("dflash2", name, args, given) for name in ("lr", "muon_lr", "warmup")],
+                             [1e-3, 1e-3, 0.01])
+            self.assertEqual([recipe_value("dspark", name, args, given) for name in ("lr", "muon_lr", "warmup")],
+                             [6e-4, 3e-3, 0.04])
+            # Blocks of 8 for a run of dflash2 drafters; next to another recipe the flag must say which block.
+            self.assertEqual((args.k_max, run_block_length(["dflash2"], args, given),
+                              run_block_length(["dspark"], args, given), run_block_length(["ce-dpace", "dspark"], args, given)),
+                             (16, 8, 16, 16))
+            with self.assertRaisesRegex(ValueError, "share its block length"):
+                run_block_length(["dflash2", "dspark"], args, given)
+            # 20 epochs for a run of dflash2 drafters; a run with another recipe keeps its own count.
+            self.assertEqual((args.epochs, run_epochs(["dflash2", "dflash2"], args, given),
+                              run_epochs(["dflash2", "dspark"], args, given), run_epochs(["dspark"], args, given)),
+                             (6, 20, 6, 6))
+            self.assertEqual(run_epochs(["dflash2"], build_parser().parse_args(["--epochs", "3"]), {"epochs"}), 3)
+            argv = ["--config", str(config), "--k-m", "12", "--lr=2e-3", "--muon-lr", "5e-4", "--warmup", "0.1"]
+            parser = build_parser()
+            args, given = parse_with_config(parser, argv), flags_given(parser, argv)
+            self.assertEqual(given, {"config", "k_max", "lr", "muon_lr", "warmup"})
+            self.assertEqual([recipe_value("dflash2", name, args, given) for name in ("lr", "muon_lr", "warmup")],
+                             [2e-3, 5e-4, 0.1])
+            self.assertEqual((run_block_length(["dflash2"], args, given),
+                              run_block_length(["dflash2", "dspark"], args, given)), (12, 12))
+            muon, adamw = build_optimizers(self.drafter("dflash2"), "dflash2", args, given)
+            self.assertEqual((muon.defaults["lr"], adamw.defaults["lr"]), (5e-4, 2e-3))
+        linear, cosine = lr_shape("dflash2", 0.01, 1000), lr_shape("dspark", 0.04, 1000)
+        self.assertEqual([round(linear(s), 4) for s in (0, 9, 10, 505, 999, 1000)], [0.1, 1.0, 1.0, 0.5, 0.001, 0.0])
+        self.assertEqual([round(cosine(s), 4) for s in (0, 39, 40, 520, 1000)], [0.025, 1.0, 1.0, 0.5, 0.0])
+
+    def test_drafter_type_names_the_recipe_block_and_epochs_of_the_configs_drafter(self):
+        """--drafter-type keeps the layers and depth weights of the --config's drafter and takes the type's
+        recipe, block length and epochs: the settings the released Inkling drafters were trained with. Flags on
+        the command line replace the block and the epochs, and --drafter does not go with it."""
+        from training.common.cli import flags_given, parse_with_config
+        from training.drafter.train import apply_drafter_type, run_block_length, run_epochs
+
+        def resolve(*argv):
+            parser = build_parser()
+            args, given = parse_with_config(parser, list(argv)), flags_given(parser, list(argv))
+            apply_drafter_type(args, given)
+            recipes = [parse_drafter(spec)[3] for spec in args.drafter]
+            return args, run_block_length(recipes, args, given), run_epochs(recipes, args, given)
+
+        configs = Path(__file__).resolve().parents[2] / "configs" / "drafter"
+        inkling = str(configs / "inkling-2-mini-varloop.json")
+        released = {"dflash": ("dflash:5:1=0.5,2=0.25,3=0.25:ce-dpace", 16, 6),
+                    "dspark": ("dspark:5:1=0.5,2=0.25,3=0.25:dspark", 8, 10),
+                    "dflash2": ("dflash2:5:1=0.5,2=0.25,3=0.25:dflash2", 8, 20)}
+        for kind, (spec, block, epochs) in released.items():
+            with self.subTest(kind=kind):
+                args, k_max, count = resolve("--config", inkling, "--drafter-type", kind)
+                self.assertEqual((args.drafter, k_max, count), ([spec], block, epochs))
+                self.assertTrue(args.target_tensor_cores)  # the config's default for Inkling
+        args, k_max, count = resolve("--config", str(configs / "ouro-1.4b-thinking-w64.json"), "--drafter-type", "dflash")
+        self.assertEqual((args.drafter, k_max, count), (["dflash:5:1=0.5,2=0.125,3=0.125,4=0.25:ce-dpace"], 16, 6))
+        self.assertFalse(args.target_tensor_cores)
+        args, k_max, count = resolve("--config", inkling, "--drafter-type", "dspark", "--k-max", "16", "--epochs", "2",
+                                     "--no-target-tensor-cores")
+        self.assertEqual((k_max, count, args.target_tensor_cores), (16, 2, False))
+        with self.assertRaisesRegex(ValueError, "without --drafter"):
+            resolve("--config", inkling, "--drafter-type", "dspark", "--drafter", "a:5:1=1")
+
+    # The DSpark tests of the fixture do not apply to this recipe.
+    test_the_heads_are_speculators = test_the_loss_is_speculators_dspark_loss = None
+    test_every_slot_of_a_block_is_trained_without_the_chain_mask = None
+    test_a_step_trains_the_backbone_and_both_heads_against_the_targets_distribution = None
+    test_the_two_slot_layouts_read_the_same_tokens_and_labels = test_the_dflash_recipe_is_unchanged_and_has_no_heads = None
+    test_the_softcap_and_its_gradient_are_the_formulas = test_the_bias_is_added_before_the_softcap = None
+
+
 class ExportAndRuntimeTests(unittest.TestCase):
     def checkpoint(self, root, kind, anchor_predicts=False):
         target = Inkling2Target.from_model(load())
@@ -485,6 +726,35 @@ class ExportAndRuntimeTests(unittest.TestCase):
         out = root / f"export-{kind}-{int(anchor_predicts)}"
         export.main(["--checkpoint", str(path), "--out", str(out), "--target-name", "org/mini@rev"])
         return out, module
+
+    def test_an_engine_reuses_the_drafter_across_independent_requests(self):
+        options = dict(block_size=4, max_model_len=64, device="cpu", precision="exact", dtype="float32")
+        with tempfile.TemporaryDirectory() as root, patch("transformers.AutoTokenizer.from_pretrained"):
+            out, _ = self.export(Path(root), None)
+            engine = TwoDSD(str(MODEL_DIR), str(out), **options)
+            with patch.object(ContextDFlashAdapter, "from_export", wraps=ContextDFlashAdapter.from_export) as load:
+                def run(prompt, **kwargs):
+                    result, = engine.generate([prompt], max_new_tokens=5, warmup_requests=0, **kwargs)
+                    return result["output_ids"]
+
+                self.assertEqual(run(PROMPT), WANT[:5])
+                sampled = run(PROMPT[::-1], temperature=0.6, seeds=[3])
+                self.assertEqual(run(PROMPT), WANT[:5])
+                self.assertEqual(run(PROMPT[::-1], temperature=0.6, seeds=[3]), sampled)
+                self.assertEqual(load.call_count, 1)
+                with self.assertRaisesRegex(ValueError, "capacity"):
+                    run([])
+                self.assertEqual(run(PROMPT), WANT[:5])
+                self.assertEqual(load.call_count, 1)
+                with patch("vllm.v1.spec_decode.inkling2_2d.FinalizedTreeExecutor.generate",
+                           side_effect=RuntimeError("interrupted decode")):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted decode"):
+                        run(PROMPT)
+                self.assertEqual(run(PROMPT), WANT[:5])
+                self.assertEqual(load.call_count, 2)
+                engine.options.update(stage="stage1", d1=3)
+                self.assertEqual(run(PROMPT), WANT[:5])
+                self.assertEqual(load.call_count, 3)
 
     def test_an_export_is_against_the_target_of_training(self):
         """Training records the config hash of its target in the checkpoint: an export against another
@@ -534,6 +804,97 @@ class ExportAndRuntimeTests(unittest.TestCase):
             config = json.loads((self.export(Path(root), "vanilla", True)[0] / "config.json").read_text())
             self.assertEqual((config["block_size"], config["loopedtf_drafter"]["dspark"]["sample_from_anchor"]),
                              (3, True))
+
+    def test_a_dflash2_export_holds_its_convolutions_and_selector_and_drafts_with_them(self):
+        """The export names the kind (so that nothing loads it as a DFlash drafter), its settings and the block
+        length the convolutions were trained with. The run-time adapter drafts the training module's tokens:
+        its layers' states, then speculators' selector slot after slot on the head's logits before the softcap.
+        2DSD with it names plain decoding's tokens."""
+        settings = {"slots": 4, "selector_rank": 6, "selector_top_k": 4, "conv_kernel": 2, "conv_group": 16}
+        target = Inkling2Target.from_model(load())
+        cfg = drafter_config(2, target.model.config)
+        torch.manual_seed(3)
+        module = DepthDFlash(cfg, 5, dflash2=dict(settings, vocab=100))
+        with torch.no_grad():  # away from the DFlash start, and exactly what the BF16 export holds
+            module.mask_emb.normal_()
+            for layer in module.layers:
+                for conv in (layer.attention_conv, layer.mlp_conv):
+                    conv.base_kernel.add_(0.3 * torch.randn_like(conv.base_kernel))
+                    conv.kernel_projection.weight.normal_(std=0.1)
+            selector = module.candidate_selector
+            for weight in (selector.predecessor_codebook, selector.successor_codebook,
+                           selector.hidden_projection.weight):
+                weight.normal_(std=0.7)
+            for parameter in module.parameters():
+                parameter.copy_(parameter.to(torch.bfloat16).float())
+        ck = {"model": module.state_dict(), "cfg": cfg.to_dict(), "feat_layers": target.feat_layers,
+              "d_weights": {1: .5, 2: .25, 3: .25}, "recipe": "dflash2", "heads": None, "dflash2": settings,
+              "k_max": 4, "learn_mask": True, "mask_token": 100, "input_format": "loop-context",
+              "target": "inkling-2-mini", "target_variant": "original", "target_spec": str(MODEL_DIR),
+              "target_loops": R, "step": 7}
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            torch.save(ck, root / "ck.pt")
+            out = root / "export"
+            export.main(["--checkpoint", str(root / "ck.pt"), "--out", str(out), "--target-name", "org/mini@rev"])
+            config = json.loads((out / "config.json").read_text())
+            self.assertEqual(config["architectures"], ["DFlash2DraftModel"])
+            self.assertEqual(config["block_size"], 4)
+            self.assertEqual(config["loopedtf_drafter"]["dflash2"],
+                             {"conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 6, "selector_top_k": 4,
+                              "block_rows": 4, "selector_softcap": "after-correction"})
+            self.assertNotIn("dspark", config["loopedtf_drafter"])
+            with safe_open(out / "model.safetensors", "pt") as handle:
+                names = set(handle.keys())
+                self.assertEqual(tuple(handle.get_tensor("candidate_selector.successor_codebook").shape), (100, 6))
+            self.assertTrue({"candidate_selector.predecessor_codebook", "candidate_selector.hidden_projection.weight",
+                             "layers.0.attention_conv.base_kernel", "layers.1.mlp_conv.kernel_projection.weight"}
+                            <= names)
+            runner = Inkling2BatchRunner(load(), (1, 2, 3), max_len=64)
+            adapter = ContextDFlashAdapter.from_export(out, embed=runner.embed, lm_head=runner.raw_logits,
+                                                       max_len=64, device="cpu", dtype=torch.float32,
+                                                       use_cuda_graph=False)
+            self.assertEqual((adapter.dflash2.taps, adapter.dflash2.top_k, adapter.dspark, adapter.first_slot),
+                             (2, 4, None, 1))
+            torch.manual_seed(4)
+            states = [torch.randn(3, 32), None, torch.randn(2, 32)]
+            requests = [{"head": 4}, {"head": 9}, {"head": 31}]
+            with patch.object(adapter, "_context_outputs", return_value=(states, False)):
+                drafts = adapter.draft_context_many(requests)
+                rows = adapter.context_logits(requests)
+            changed = []
+            for request, hidden, draft, logits in zip(requests, states, drafts, rows):
+                if hidden is None:
+                    self.assertEqual((draft.token_ids.numel(), draft.confidence, logits), (0, None, None))
+                    continue
+                previous, tokens = request["head"], []
+                for slot, state in enumerate(hidden):
+                    with torch.no_grad():
+                        ids, scores = module.candidate_selector.select(runner.raw_logits(state[None]), state[None],
+                                                                       torch.tensor([previous]))
+                    torch.testing.assert_close(logits[slot, ids[0]], scores[0].float(), rtol=1e-5, atol=1e-5)
+                    self.assertEqual(int(torch.isfinite(logits[slot]).sum()), 4)  # the candidates only
+                    previous = int(ids[0, scores[0].argmax()])
+                    tokens.append(previous)
+                self.assertEqual((draft.token_ids.tolist(), draft.confidence), (tokens, None))
+                changed.append(runner.raw_logits(hidden).argmax(-1).tolist() != tokens)
+            self.assertTrue(any(changed))  # the selector changes drafts
+            tokenizer = SimpleNamespace(encode=lambda text: [])
+            options = dict(block_size=4, max_model_len=64, device="cpu", precision="exact", dtype="float32")
+            for extra in (dict(stage="stage2b", d1=1), dict(stage="stage1", d1=3), dict(runner="static")):
+                with self.subTest(extra=extra), \
+                        patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer):
+                    [result] = TwoDSD(str(MODEL_DIR), str(out), **options, **extra).generate(
+                        [PROMPT], max_new_tokens=len(WANT), warmup_requests=0)
+                    self.assertEqual(result["output_ids"], WANT)
+                    self.assertEqual((result["settings"]["drafter_dflash2"], result["settings"]["drafter_heads"]),
+                                     (config["loopedtf_drafter"]["dflash2"], None))
+                    self.assertGreater(result["drafter_runtime_stats"]["leaf_drafts"], 0)
+            # A run that names no block size takes the export's block of 4, shorter than the preset's 8.
+            with patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer):
+                [result] = TwoDSD(str(MODEL_DIR), str(out), **{k: v for k, v in options.items() if k != "block_size"}
+                                  ).generate([PROMPT], max_new_tokens=len(WANT), warmup_requests=0)
+            self.assertEqual((result["output_ids"], result["settings"]["block_size"]), (WANT, 4))
 
     def test_drafts_and_confidences_are_the_training_heads_decided_left_to_right(self):
         """For each kind of sequential head: the adapter's drafts and confidences of a block are those of
@@ -596,57 +957,15 @@ class ExportAndRuntimeTests(unittest.TestCase):
                 self.assertEqual(result["output_ids"], WANT)  # the static runner, eager on the CPU
                 self.assertEqual((result["settings"]["target_path"], result["settings"]["cuda_graph"]),
                                  ("static", False))
-            vocabulary = Path(root) / "vocabulary.json"  # host-side checks before any id reaches the device
-            static = dict(block_size=4, runner="static", **engine_options)
-            dspark = Path(root) / "export-vanilla-0"
-            with patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer):
-                vocabulary.write_text(json.dumps({"ids": list(range(0, 100, 2))}))
-                [result] = TwoDSD(str(MODEL_DIR), str(dspark), draft_vocab=str(vocabulary), **static).generate(
-                    [PROMPT], max_new_tokens=len(WANT), warmup_requests=0)
-                self.assertEqual(result["output_ids"], WANT)
-                for bad in ([], [1.5, 2], [3, 100], [-1, 2], "1,2"):
-                    vocabulary.write_text(json.dumps({"ids": bad}))
-                    with self.assertRaisesRegex(ValueError, "integers in"):
-                        TwoDSD(str(MODEL_DIR), str(dspark), draft_vocab=str(vocabulary), **static).generate(
-                            [PROMPT], max_new_tokens=4, warmup_requests=0)
             other = Path(root) / "other-checkpoint"  # the same weights under another config.json
             shutil.copytree(MODEL_DIR, other)
             (other / "config.json").write_text((other / "config.json").read_text() + "\n")
             with patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer):
                 with self.assertRaisesRegex(ValueError, "was trained against org/mini@rev"):
                     TwoDSD(str(other), str(out), block_size=4, **engine_options)
-                engine = TwoDSD(str(other), str(out), block_size=4, drafter_of_other_target=True, **engine_options)
-                [result] = engine.generate([PROMPT], max_new_tokens=len(WANT), warmup_requests=0)
-                self.assertEqual(result["output_ids"], WANT)
             with self.assertRaisesRegex(ValueError, "block"), \
                     patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer):
                 TwoDSD(str(MODEL_DIR), str(out), block_size=8, **engine_options).generate(
-                    [PROMPT], max_new_tokens=8, warmup_requests=0)
-
-    def test_the_confidence_threshold_ends_blocks_and_keeps_the_output(self):
-        """draft_confidence drops the drafted slots from the first one whose confidence is below it: at 1.0
-        no drafted token is kept, at 0.0 every one is, and the output is plain decoding's either way."""
-        tokenizer = SimpleNamespace(encode=lambda text: [])
-        options = dict(block_size=4, stage="stage1", d1=1, max_model_len=64, device="cpu", precision="exact",
-                       dtype="float32")
-        with tempfile.TemporaryDirectory() as root, \
-                patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer):
-            out, _ = self.export(Path(root), "vanilla")
-            slots = {}
-            for threshold in (None, 0.0, 0.5, 1.0):
-                engine = TwoDSD(str(MODEL_DIR), str(out), draft_confidence=threshold, **options)
-                [result] = engine.generate([PROMPT], max_new_tokens=len(WANT), warmup_requests=0)
-                self.assertEqual(result["output_ids"], WANT)
-                self.assertEqual(result["settings"]["draft_confidence"], threshold)
-                slots[threshold] = (result["stats"]["draft_slots"], result["stats"]["draft_slots_cut"])
-            self.assertEqual(slots[0.0], slots[None])
-            self.assertEqual(slots[None][1], 0)
-            self.assertEqual(slots[1.0][0], 0)
-            self.assertGreater(slots[1.0][1], 0)
-            self.assertLessEqual(slots[0.5][0], slots[None][0])
-            plain, _ = self.export(Path(root), None)
-            with self.assertRaisesRegex(RuntimeError, "confidence head"):
-                TwoDSD(str(MODEL_DIR), str(plain), draft_confidence=0.5, **options).generate(
                     [PROMPT], max_new_tokens=8, warmup_requests=0)
 
 

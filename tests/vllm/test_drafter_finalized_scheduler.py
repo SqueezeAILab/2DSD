@@ -4,6 +4,7 @@ import collections
 import itertools
 import random
 import unittest
+import weakref
 from types import SimpleNamespace
 
 import torch
@@ -168,6 +169,120 @@ def expected(prompt, count, causal=True, eos=(), loops=4):
 
 
 class FinalizedSchedulerTests(unittest.TestCase):
+    def test_incremental_drafter_receives_each_verified_feature_before_the_table_is_reused(self):
+        class ObservedDraft(Draft):
+            def reset(self):
+                super().reset()
+                self.prefixes, self.sizes = [], []
+                self.saved = None
+
+            def draft_context_many(self, requests):
+                first = requests[0]
+                table, end = first["prefix_features"], first["prefix_len"]
+                start = first.get("prefix_feature_start", 0)
+                self.sizes.append(len(table))
+                if self.accepts_incremental_features:
+                    assert (0 if self.saved is None else len(self.saved)) == start
+                    new = table[:end - start].clone()
+                    self.saved = new if self.saved is None else torch.cat((self.saved, new))
+                    requests = [dict(r, prefix_features=self.saved) for r in requests]
+                self.prefixes.append(requests[0]["prefix_features"][:end].clone())
+                return super().draft_context_many(requests)
+
+        for stage, depth in (("stage1", 4), ("stage2b", 1)):
+            arms = []
+            for incremental in (False, True):
+                draft = ObservedDraft(corrupt=True)
+                draft.accepts_incremental_features = incremental
+                scheduler = executor(GrowingRunner(8), draft, 4, stage, d1=depth)
+                requests = []
+                for prompt in ([3, 4, 5], [21, 15, 3, 4, 5, 6, 8]):
+                    result = scheduler.generate(prompt, 55, [])
+                    self.assertIsNone(scheduler.prefix_features)
+                    if incremental:
+                        self.assertEqual(draft.sizes[0], len(prompt))
+                        self.assertLess(max(draft.sizes[1:]), 55)
+                    requests.append((result, draft.prefixes))
+                arms.append(requests)
+            for (old, old_prefixes), (new, new_prefixes) in zip(*arms, strict=True):
+                self.assertEqual(old["output_ids"], new["output_ids"])
+                self.assertEqual(old["stats"], new["stats"])
+                for a, b in zip(old_prefixes, new_prefixes, strict=True):
+                    self.assertTrue(torch.equal(a, b))
+
+    def test_optional_call_history_leaves_aggregate_stats_and_trace_intact(self):
+        for temp in (0, 0.8):
+            with self.subTest(temperature=temp):
+                def run(detailed):
+                    return executor(GrowingRunner(16), Draft(corrupt=True), 4, "stage2b",
+                                    record_trace=True, temperature=temp, keep_per_call=detailed).generate(
+                                        [3, 4, 5], 64, [], seed=31)
+                detailed, compact = run(True), run(False)
+                self.assertEqual(len(detailed["stats"].pop("per_call")), detailed["stats"]["calls"])
+                self.assertEqual(compact["stats"], detailed["stats"])
+                self.assertEqual(compact["output_ids"], detailed["output_ids"])
+                self.assertEqual(compact["scheduler_trace"], detailed["scheduler_trace"])
+
+    def test_full_depth_only_drafts_a_single_block_on_its_verified_prefix(self):
+        from vllm.v1.spec_decode.looped_dflash_context import drafting_grid
+
+        for k in (2, 8, 16):
+            for corrupt in (False, True):
+                with self.subTest(k=k, corrupt=corrupt):
+                    runner, draft = GrowingRunner(8), Draft(corrupt=corrupt)
+                    result = executor(runner, draft, k, "stage1", d1=runner.R).generate([3, 4, 5], 37, [])
+                    self.assertEqual(result["output_ids"], expected([3, 4, 5], 37))
+                    self.assertEqual(set(draft.batches), {1})
+                    self.assertTrue(all(r["anchor_depth"] == runner.R and r["anchor_pos"] == r["verified_end"]
+                                        for r in draft.requests))
+                    self.assertEqual(drafting_grid(runner.R, k, full_depth_only=True), ((1,), (0,)))
+                    self.assertGreater(len(drafting_grid(runner.R, k)[0]), 1)
+
+    def test_request_bounds_and_lifetime_of_prefix_features(self):
+        class RecordedRunner(GrowingRunner):
+            def prefill(self, tokens):
+                result = super().prefill(tokens)
+                self.prefill_refs = [weakref.ref(result.hidden), weakref.ref(result.features)]
+                return result
+
+        class RecordedDraft(Draft):
+            def draft_context_many(self, requests):
+                for request in requests:
+                    table = request["prefix_features"]
+                    self.tables.append((len(table), weakref.ref(table)))
+                self.prompt_still_live = [ref() is not None for ref in runner.prefill_refs]
+                if self.fail:
+                    self.events.clear()
+                    raise RuntimeError("draft interrupted")
+                return super().draft_context_many(requests)
+
+        runner, draft = RecordedRunner(8), RecordedDraft()
+        scheduler = executor(runner, draft, 4, "stage2b")
+        draft.tables, draft.fail = [], False
+        for prompt, cap in (([2, 7], 13), ([4, 8, 3, 1], 31), ([6], 7)):
+            draft.tables.clear()
+            self.assertEqual(scheduler.generate(prompt, cap, [])["output_ids"], expected(prompt, cap))
+            self.assertEqual({rows for rows, _ in draft.tables}, {len(prompt) + cap})
+            self.assertEqual(draft.prompt_still_live, [False, False])
+            self.assertTrue(all(ref() is None for _, ref in draft.tables))
+            self.assertIsNone(scheduler.prefix_features)
+
+        first = expected([6], 1)[0]
+        for cap, eos in ((1, []), (10, [first])):
+            draft.tables.clear()
+            self.assertEqual(scheduler.generate([6], cap, eos)["output_ids"], [first])
+            self.assertFalse(draft.tables)
+            self.assertIsNone(scheduler.prefix_features)
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            scheduler.generate([6], runner.max_len, [])
+        draft.fail = True
+        with self.assertRaisesRegex(RuntimeError, "draft interrupted"):
+            scheduler.generate([6], 7, [])
+        self.assertIsNone(scheduler.prefix_features)
+        self.assertTrue(all(ref() is None for _, ref in draft.tables))
+        draft.fail = False
+        self.assertEqual(scheduler.generate([6], 7, [])["output_ids"], expected([6], 7))
+
     def test_all_stages_and_widths_match_exact_causal_ar(self):
         for stage in ("stage1", "stage2a", "stage2b"):
             for k in (1, 4, 8, 16):

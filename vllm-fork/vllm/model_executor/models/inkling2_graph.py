@@ -44,11 +44,13 @@ checkpoints).
 """
 
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
 import torch
 
+from vllm.v1.spec_decode.looped_worker_resources import capture_graph
 from vllm.model_executor.models.inkling2_batch import Inkling2BatchRunner
 from vllm.model_executor.models import inkling2_ops as ops
 from vllm.model_executor.models.inkling2_fast import fused_experts, fused_experts_supported
@@ -109,7 +111,7 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
     """
 
     def __init__(self, model, readout_depths, *, use_cuda_graph=True, fused_experts=None,
-                 kernel_attention=None, row_kernels=None, **options):
+                 kernel_attention=None, row_kernels=None, share_readout=False, **options):
         dims = {model.config.attention_dims(layer)
                 for layer in range(model.config.num_hidden_layers)}
         if len(dims) != 1:
@@ -130,11 +132,16 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
         if row_kernels and not self.kernel_attention:
             raise ValueError("Row kernels run with kernel attention")
         self.row_kernels = self.kernel_attention if row_kernels is None else bool(row_kernels)
+        # Tree-attention kernels recover positions from each row's ordered path and prefix length.
+        self._store_slot_positions = not self.kernel_attention
         if humming and self.fused_experts and not self.row_kernels:
             raise ValueError("Humming experts run with row kernels")
         self._rows_cache = {}
         self.use_cuda_graph = bool(use_cuda_graph) and self.fused_experts
         self._graphs, self._pool, self._moe_configs = {}, None, {}
+        # The finalized worker consumes a readout before the next target call. Standalone runners keep
+        # each shape's ordinary graph output lifetime.
+        self._coda_buffers = {} if share_readout and self.use_cuda_graph and self.row_kernels else None
         self._commit_graphs = {}
         # Passes run ahead of their calls for a schedule that reads out at depth R only (advance_nodes).
         self.fuse_passes, self._ahead = bool(options.pop("fuse_passes", True)), None
@@ -226,6 +233,9 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
         self.slots = slots
         # Captured graphs hold the old tensors, and the outputs of the last replay, which the executor may still
         # hold, live in the old pool: the next capture starts a new pool, as DoryGraphRunner does on growth.
+        self._clear_graphs()
+
+    def _clear_graphs(self):
         self._graphs.clear()
         self._commit_graphs.clear()
         self._pool = None
@@ -252,7 +262,7 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
                 if self.config.is_local(layer):
                     first = max(0, length - keep)
                     span = slice(first - self.origin, length - self.origin)
-                    at = int(self.sw_index[g])
+                    at = self.sw_first[layer] + i
                     keys, values = self.PKs[at, span], self.PVs[at, span]
                 else:
                     first, at = 0, self.fa_index[layer] + i
@@ -271,29 +281,35 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
     @torch.no_grad()
     def prefill(self, token_ids):
         self.reset()
-        core, cache = self.core, Inkling2Cache()
+        core = self.core
         visits = [layer if layer < core.start else layer + (self.R - 1) * len(core)
                   for layer in self.feature_layers]
-        out = self.model.forward(token_ids, num_passes=self.R, depths=tuple(self.depth_list), taps=visits,
-                                 cache=cache, pass_end=False)
         origin = 0
-        for (layer, index), plane in cache.planes.items():
+
+        def store_plane(layer, index, plane):
+            nonlocal origin
             i = (0 if layer < core.start else index - 1 if layer < core.stop
                  else self.depth_list.index(index))
             g, count = self.base[layer] + i, plane.keys.shape[0]
             if self.config.is_local(layer):
-                at, origin = int(self.sw_index[g]), plane.first
+                at, origin = self.sw_first[layer] + i, plane.first
                 self.PKs[at, :count], self.PVs[at, :count] = plane.keys, plane.values
             else:
                 at = self.fa_index[layer] + i
                 self.PKf[at, :count], self.PVf[at, :count] = plane.keys, plane.values
             for stream, history in plane.conv.items():
                 self.PC[stream][g] = history
-        self._set_length(cache.length, origin)
-        hidden = out.readouts[self.R].hidden
-        features = torch.cat([*(out.features[visit] for visit in visits),
-                              *([hidden] if self.final_feature else [])], -1)
-        return SimpleNamespace(hidden=hidden, features=features)
+
+        # Short prompts fit in the local window. Copy those planes after
+        # prefill. For long prompts release each completed plane before the next layer.
+        cache = Inkling2Cache() if len(token_ids) <= self.window_size else None
+        hidden, features = self.model.prefill(token_ids, num_passes=self.R, depths=tuple(self.depth_list), taps=visits,
+                                 cache=cache, plane_sink=store_plane if cache is None else None)
+        if cache is not None:
+            for (layer, index), plane in cache.planes.items():
+                store_plane(layer, index, plane)
+        self._set_length(len(token_ids), origin)
+        return self._prefill_result(hidden, features, visits)
 
     # Tree.
 
@@ -320,7 +336,7 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
                     torch.cuda.synchronize(self.device)
                     if self._pool is None:
                         self._pool = torch.cuda.graph_pool_handle()
-                    with torch.cuda.graph(entry["graph"], pool=self._pool):
+                    with self._capture(entry["graph"]):
                         self._move(entry["slots"])  # recorded, not run: the replay below moves the rows
                 else:
                     entry["slots"].copy_(part)
@@ -466,6 +482,18 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
                          extra=[loops[row] for row in read]))
         return read, argmax[:len(read)], logits[:len(read)]
 
+    @contextmanager
+    def _capture(self, graph):
+        # PyTorch can raise at capture_end before its context restores the caller's CUDA stream.
+        try:
+            with capture_graph(graph, self.device, pool=self._pool):
+                yield
+        except BaseException:
+            # A failed capture_end can leave this pool recording. Recapture into a new pool on retry.
+            self._clear_graphs()
+            self._ahead = None
+            raise
+
     def _run(self, phase, capacity, later, host, width):
         """One phase over staged rows: eagerly, or by replaying its graph."""
         if not self.use_cuda_graph:
@@ -485,7 +513,7 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
             if self._pool is None:
                 self._pool = torch.cuda.graph_pool_handle()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pool):
+            with self._capture(graph):
                 entry["out"] = self._body(phase, entry["meta"], width, capacity, later)
             entry["graph"] = graph
             self.stats["graph_captures"] += 1
@@ -548,13 +576,26 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
                 coda[layer] = partial
             blocks, partial = self._layer_step(layer, r, capacity, blocks, partial)
         hidden = self._readout_hidden(blocks, partial)
-        taps = [self.pre_tap[r.slot, self.pre_taps.index(layer)] if layer in self.pre_taps
-                else self.core_tap[depth, r.slot, self.core_taps.index(layer)] if layer in self.core_taps
-                else coda[layer]
-                for layer in self.feature_layers]
-        self.feat[r.plane, r.slot] = torch.cat([*taps, *([hidden] if self.final_feature else [])], -1)
-        logits = self.logits(hidden)
+        if self.nf:
+            taps = [self.pre_tap[r.slot, self.pre_taps.index(layer)] if layer in self.pre_taps
+                    else self.core_tap[depth, r.slot, self.core_taps.index(layer)] if layer in self.core_taps
+                    else coda[layer]
+                    for layer in self.feature_layers]
+            self.feat[r.plane, r.slot] = torch.cat([*taps, *([hidden] if self.final_feature else [])], -1)
+        logits = self._coda_logits(hidden)
         return logits, logits.argmax(-1)
+
+    def _coda_logits(self, hidden):
+        """Share the softcap output of coda graphs with equal row counts across path and prefix lengths."""
+        cap = self.config.final_logit_softcapping
+        if (self._coda_buffers is None or not cap or cap <= 0
+                or getattr(self.logits, "__func__", None) is not Inkling2GraphRunner.logits):
+            return self.logits(hidden)
+        raw = self.raw_logits(hidden)
+        rows = raw.shape[0]
+        if rows not in self._coda_buffers:
+            self._coda_buffers[rows] = torch.empty_like(raw)
+        return torch.mul(torch.tanh(raw / cap), cap, out=self._coda_buffers[rows])
 
     def _readout_hidden(self, blocks, partial):
         """The final-norm state of the rows, the unembedding's input (held in the arithmetic dtype)."""
@@ -571,15 +612,6 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
         if not self.row_kernels:
             return super().raw_logits(hidden)
         return ops.gemv_any(hidden.to(torch.bfloat16), self.model.checkpoint.unembedding)
-
-    def vocabulary_logits(self, ids):
-        """A callable from hidden states [n, H] to the logits before the softcap of the tokens ``ids``
-        alone [n, len(ids)]: their unembedding rows, gathered once (a drafter's restricted readout, in BF16
-        with row kernels: the dtype a DSpark head sums in)."""
-        if not self.row_kernels:
-            return lambda hidden: self.raw_logits(hidden)[:, ids]
-        table = self.model.checkpoint.unembedding[ids].contiguous()
-        return lambda hidden: ops.gemv_any(hidden.to(torch.bfloat16), table, torch.bfloat16)
 
     def logits(self, hidden):
         if not self.row_kernels:
@@ -712,16 +744,17 @@ class Inkling2GraphRunner(Inkling2BatchRunner):
                                             self._query(layer), None, 0.0, True, eps)
                     x = self._blend_rows(layer, slice(0, 3), mixes.expand(3, -1, -1) if local else mixes,
                                          messages[:3], norms.expand(3, -1) if local else norms, r.later)
-        x_q, x_k, x_v = x.unbind(0) if x.shape[0] == 3 else (x[0],) * 3
         heads, dim = self.heads, self.head_dim
         tau = None if local else r.tau
         # One product per input: the columns of each are the projections that read it. A sliding
         # layer has one input for all of them unless messages were blended into q, k and v.
         shared = x.shape[0] == 1
-        # GEMV launches: an output is its row's ordered sum with its weight row, so it is the same in a
-        # call of one row or many, and in a merged product or its own (cuBLAS picks kernels by shape).
-        products = [ops.gemv_any(x_in, weights, half).split(widths, dim=1)
-                    for x_in, (weights, widths) in zip((x_q, x_k, x_v), self._projections(layer, shared))]
+        groups = self._projections(layer, shared)
+        if shared:
+            projections = (ops.gemv_any(x[0], groups[0][0], half),)
+        else:
+            projections = ops.project_qkv(x, *(weights for weights, _ in groups))
+        products = [output.split(widths, dim=1) for output, (_, widths) in zip(projections, groups)]
         wq, wr, gate, sink = products[0][:4]
         query = ops.clip_heads(wq, self._clip_scale(layer, "q_l2_clip", heads, dim), heads,
                                c.qk_l2_clip_threshold, c.l2_clip_eps, tau)

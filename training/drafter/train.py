@@ -8,12 +8,18 @@ from the same features, so the dominant target cost is paid once and all drafter
 in identical order.
 
   torchrun --standalone --nproc-per-node 8 -m training.drafter.train \\
-      --config configs/drafter/ouro-1.4b-thinking-w64.json --target-path W64_CHECKPOINT \\
+      --config configs/drafter/ouro-1.4b-thinking-w64.json --drafter-type dflash \\
       --traces TRACES --out RUN [--resume]
 
+  --drafter-type dflash|dspark|dflash2       the --config's drafter (its layers and depth weights) as that
+  type: its recipe, block length and epochs (16 and 6, 8 and 10, 8 and 20) unless --k-max or --epochs is given.
   --drafter NAME:LAYERS:D_WEIGHTS[:RECIPE]   e.g. drafter:5:1=0.5,2=0.125,3=0.125,4=0.25
-  RECIPE is ce-dpace (default: DFlash, the paper's) or dspark (DSpark with speculators' heads, loss and
-  optimizers; training.drafter.model). Both read the same features, blocks and anchor depths.
+  RECIPE is ce-dpace (default: DFlash, the paper's), dspark (DSpark with speculators' heads, loss and
+  optimizers) or dflash2 (DFlash-2 with speculators' layers, candidate selector, loss and optimizers;
+  training.drafter.model). All read the same features, blocks and anchor depths.
+  A dflash2 drafter takes its recipe's learning rates and warm-up share unless --lr, --muon-lr or --warmup is
+  on the command line, and a run of dflash2 drafters only its block of 8 and its 20 epochs unless --k-max or
+  --epochs is: the config file's values are those of its DFlash drafter.
 Flags override the --config file. --resume continues after the last completed epoch saved in --out.
 """
 from __future__ import annotations
@@ -30,11 +36,11 @@ import torch
 import torch.distributed as dist
 
 from ..common import registry
-from ..common.cli import parse_with_config
+from ..common.cli import flags_given, parse_with_config
 from ..common.io import file_sha
 from .blocks import INPUT_FORMAT, Blocks, block_labels, sample_blocks
 from .data import load_traces, pack, packed_stream
-from .model import (DORY_MASK_TOKEN, DSPARK, LOSS, MARKOV_HEADS, MASK_TOKEN, RECIPES, DepthDFlash,
+from .model import (DFLASH2, DORY_MASK_TOKEN, DRAFTER_TYPES, DSPARK, LOSS, MARKOV_HEADS, MASK_TOKEN, RECIPES, DepthDFlash,
                     acceptance_counts, drafter_config, drafter_forward)
 from .targets import ReplayTarget, native_target, target_feature_layers
 
@@ -61,7 +67,7 @@ def build_parser():
                     help="replay consecutive packs together until their documents hold this many tokens")
     ap.add_argument("--target-experts", choices=("dense", "packed"), default="dense",
                     help="Inkling 2: hold every expert dequantized on the GPU (49 GiB of weights) or packed")
-    ap.add_argument("--target-tensor-cores", action="store_true",
+    ap.add_argument("--target-tensor-cores", action=argparse.BooleanOptionalAction, default=False,
                     help="Inkling 2: run the target as FastInkling2 (tensor-core products, grouped expert GEMM, "
                          "attention kernel); needs a GPU and dense experts for the full speed-up")
     ap.add_argument("--mask-token", type=int, help="embedding row that initialises the mask (default: Dory "
@@ -69,7 +75,18 @@ def build_parser():
                                                    f"{MASK_TOKEN})")
     ap.add_argument("--traces", type=Path, help="directory with train.jsonl and dev.jsonl")
     ap.add_argument("--out", type=Path)
-    ap.add_argument("--drafter", nargs="+", help="NAME:LAYERS:D_WEIGHTS[:ce-dpace|dspark] per drafter")
+    ap.add_argument("--drafter", nargs="+", help="NAME:LAYERS:D_WEIGHTS[:ce-dpace|dspark|dflash2] per drafter")
+    ap.add_argument("--drafter-type", choices=tuple(DRAFTER_TYPES),
+                    help="train the --config's drafter (its layers and depth weights) as this type: the type's "
+                         "recipe, block length and epochs unless --k-max or --epochs is on the command line")
+    ap.add_argument("--selector-rank", type=int, default=DFLASH2["selector_rank"],
+                    help="dflash2: rank of the candidate selector's transition score")
+    ap.add_argument("--selector-top-k", type=int, default=DFLASH2["selector_top_k"],
+                    help="dflash2: the head's top tokens of a slot that the selector chooses among")
+    ap.add_argument("--conv-kernel-size", type=int, default=DFLASH2["conv_kernel"],
+                    help="dflash2: causal taps of the local convolutions inside a block")
+    ap.add_argument("--conv-group-size", type=int, default=DFLASH2["conv_group"],
+                    help="dflash2: hidden channels that share one dynamic kernel")
     ap.add_argument("--markov-head", choices=MARKOV_HEADS, default=DSPARK["markov_head"],
                     help="dspark: speculators' sequential head (vanilla: first-order Markov bias)")
     ap.add_argument("--markov-rank", type=int, default=DSPARK["markov_rank"], help="dspark: rank of the head")
@@ -79,19 +96,28 @@ def build_parser():
     ap.add_argument("--feat-layers", help="comma-separated 0-based layers inside one loop (default: DFlash rule; "
                                           "Dory: its physical sublayer taps 3,19,35,51,67)")
     ap.add_argument("--k-max", type=int, default=16,
-                    help="block length: the given token and the k_max - 1 tokens drafted after it")
+                    help="block length: the given token and the k_max - 1 tokens drafted after it (a run of "
+                         f"dflash2 drafters only: {DFLASH2['k_max']} unless given on the command line)")
     ap.add_argument("--blocks", type=int, default=1024, help="blocks per packed sequence and optimizer step")
     ap.add_argument("--micro-blocks", type=int, default=256, help="blocks per forward (gradient accumulation)")
     ap.add_argument("--seq-len", type=int, default=16384)
-    ap.add_argument("--epochs", type=int, default=6)
+    ap.add_argument("--epochs", type=int, default=6,
+                    help=f"(a run of dflash2 drafters only: {DFLASH2['epochs']} unless given on the command line)")
     ap.add_argument("--reuse", type=int, default=2, help="optimizer steps per target forward (fresh blocks each)")
-    ap.add_argument("--lr", type=float, default=6e-4, help="AdamW learning rate")
+    ap.add_argument("--lr", type=float, default=6e-4,
+                    help=f"AdamW learning rate (dflash2: {DFLASH2['lr']} unless given on the command line)")
     ap.add_argument("--muon-lr", type=float, default=DSPARK["muon_lr"],
-                    help="dspark: learning rate of the 2-D weights, which Muon updates")
-    ap.add_argument("--warmup", type=float, default=0.04)
+                    help="dspark, dflash2: learning rate of the 2-D weights, which Muon updates (dflash2: "
+                         f"{DFLASH2['muon_lr']} unless given on the command line)")
+    ap.add_argument("--warmup", type=float, default=0.04,
+                    help="share of the steps over which the rate rises; it then falls along a cosine (dflash2: "
+                         f"{DFLASH2['warmup']} and a linear fall, unless given on the command line)")
     ap.add_argument("--wd", type=float, default=0.01,
-                    help="ce-dpace: AdamW weight decay (dspark uses speculators' recipe: AdamW "
-                         f"{DSPARK['weight_decay']}, Muon {DSPARK['muon_weight_decay']})")
+                    help="ce-dpace: AdamW weight decay (dspark and dflash2 use speculators' values: AdamW "
+                         f"{DSPARK['weight_decay']} and {DFLASH2['weight_decay']}, Muon "
+                         f"{DSPARK['muon_weight_decay']})")
+    ap.add_argument("--keep-degenerate", action="store_true",
+                    help="train and evaluate on responses that end in repetition, including uncropped rollouts")
     ap.add_argument("--train-limit", type=int, default=0, help="smoke runs: domain-stratified train subset size")
     ap.add_argument("--max-steps", type=int, default=0, help="smoke runs: stop early")
     ap.add_argument("--save-every", type=int, default=0, metavar="STEPS",
@@ -125,19 +151,73 @@ def parse_drafter(spec):
     return name, int(layers), weights, recipe
 
 
-def build_optimizers(module, recipe, args):
-    """ce-dpace: AdamW over every parameter. dspark: speculators' split, Muon over the 2-D weights and AdamW
-    over the rest (norms, mask, Markov factors, confidence head)."""
-    if recipe != "dspark":
+def apply_drafter_type(args, given=()):
+    """--drafter-type: the run's one drafter keeps its layers and depth weights and takes the type's name and
+    recipe; the run takes the type's block length and epochs unless the command line names them."""
+    if "drafter" in given or len(args.drafter) != 1:
+        raise ValueError("--drafter-type names the type of the --config's one drafter; use it without --drafter")
+    _, layers, weights, *_ = args.drafter[0].split(":")
+    kind = DRAFTER_TYPES[args.drafter_type]
+    args.drafter = [f"{args.drafter_type}:{layers}:{weights}:{kind['recipe']}"]
+    for name in ("k_max", "epochs"):
+        if name not in given:
+            setattr(args, name, kind[name])
+
+
+def recipe_value(recipe, name, args, given=()):
+    """A run setting (lr, muon_lr, warmup) as a drafter of `recipe` takes it: the dflash2 recipe's own value
+    unless the flag is among `given`, those on the command line; otherwise the run's (flag, --config or
+    default)."""
+    if recipe == "dflash2" and name not in given:
+        return DFLASH2[name]
+    return getattr(args, name)
+
+
+def run_epochs(recipes, args, given=()):
+    """Epochs of a run, which its drafters share: --epochs (flag, --config or default), or the dflash2 recipe's
+    own when every drafter is one and the command line names none."""
+    return DFLASH2["epochs"] if set(recipes) == {"dflash2"} and "epochs" not in given else args.epochs
+
+
+def run_block_length(recipes, args, given=()):
+    """The block length of a run, which its drafters share: --k-max (flag, --config or default), or the
+    dflash2 recipe's own when every drafter is one and the command line names no --k-max. A dflash2 drafter
+    next to another recipe's needs the flag: neither block is the other's."""
+    if "dflash2" not in recipes or "k_max" in given:
+        return args.k_max
+    if set(recipes) != {"dflash2"}:
+        raise ValueError(f"the drafters of a run share its block length and dflash2 trains blocks of "
+                         f"{DFLASH2['k_max']}: pass --k-max to train it with the others' block")
+    return DFLASH2["k_max"]
+
+
+def build_optimizers(module, recipe, args, given=()):
+    """ce-dpace: AdamW over every parameter. dspark and dflash2: speculators' split, Muon over the 2-D weights
+    and AdamW over the rest (norms, mask, Markov factors, confidence head, the selector's codebooks), with the
+    recipe's momentum and weight decays; the learning rates are recipe_value's."""
+    if recipe == "ce-dpace":
         return [torch.optim.AdamW(module.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=args.wd,
                                   fused=True)]
     from speculators.train.optimizers import split_named_params_for_muon
 
+    own = DFLASH2 if recipe == "dflash2" else DSPARK
     muon, adamw = split_named_params_for_muon(module)
-    return [torch.optim.Muon(muon, lr=args.muon_lr, momentum=DSPARK["muon_momentum"],
-                             weight_decay=DSPARK["muon_weight_decay"], ns_steps=5,
+    return [torch.optim.Muon(muon, lr=recipe_value(recipe, "muon_lr", args, given), momentum=own["muon_momentum"],
+                             weight_decay=own["muon_weight_decay"], ns_steps=5,
                              adjust_lr_fn="match_rms_adamw"),
-            torch.optim.AdamW(adamw, lr=args.lr, weight_decay=DSPARK["weight_decay"], fused=True)]
+            torch.optim.AdamW(adamw, lr=recipe_value(recipe, "lr", args, given),
+                              weight_decay=own["weight_decay"], fused=True)]
+
+
+def lr_shape(recipe, warmup, total_steps):
+    """Step -> factor of the learning rate: a linear rise over the first `warmup` share of the steps, then a
+    cosine to zero, or for dflash2 speculators' linear fall to zero."""
+    warm = max(1, int(warmup * total_steps))
+    rest = max(1, total_steps - warm)
+    if recipe == "dflash2":
+        return lambda s: (s + 1) / warm if s < warm else max(0.0, (total_steps - s) / rest)
+    return lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / rest))
+
 
 
 def trace_expectation(model, family, target_dir, target_path=None):
@@ -194,9 +274,17 @@ def split(b, size):
 def main(argv=None):
     parser = build_parser()
     args = parse_with_config(parser, argv)
+    given = flags_given(parser, argv)
     for flag in ("model", "traces", "out", "drafter"):
         if not getattr(args, flag):
             parser.error(f"--{flag} is required (on the command line or in --config)")
+    if args.drafter_type:
+        try:
+            apply_drafter_type(args, given)
+        except ValueError as error:
+            parser.error(str(error))
+    recipes = [parse_drafter(spec)[3] for spec in args.drafter]
+    args.epochs, args.k_max = run_epochs(recipes, args, given), run_block_length(recipes, args, given)
     family = registry.family(args.model)
     dory = family == "dory"
     if family in registry.UNADAPTED and args.target != "original":
@@ -254,18 +342,24 @@ def main(argv=None):
         cfg = drafter_config(layers, target.model.config)
         heads = ({"vocab": target.lm_head.weight.shape[0], "rank": args.markov_rank, "type": args.markov_head,
                   "sample_from_anchor": args.sample_from_anchor} if recipe == "dspark" else None)
-        module = DepthDFlash(cfg, len(feat_layers), heads=heads).to(dev)
+        # DFlash-2's convolutions stay inside a block: its query rows are the given token and k_max - 1 masks.
+        dflash2 = ({"vocab": target.lm_head.weight.shape[0], "slots": args.k_max,
+                    "selector_rank": args.selector_rank, "selector_top_k": args.selector_top_k,
+                    "conv_kernel": args.conv_kernel_size, "conv_group": args.conv_group_size}
+                   if recipe == "dflash2" else None)
+        module = DepthDFlash(cfg, len(feat_layers), heads=heads, dflash2=dflash2).to(dev)
         with torch.no_grad():
             module.mask_emb.copy_(target.embed.weight[args.mask_token].float())
         wrapped = (torch.nn.parallel.DistributedDataParallel(module, device_ids=[local], broadcast_buffers=False)
                    if distributed else module)
         drafters.append({"name": name, "layers": layers, "d_weights": d_weights, "recipe": recipe, "cfg": cfg,
-                         "heads": heads, "module": module, "model": wrapped,
+                         "heads": heads, "dflash2": dflash2, "module": module, "model": wrapped,
                          "rng": random.Random(args.seed * 1000 + rank * 17 + len(drafters)),
                          "params": sum(p.numel() for p in module.parameters()), "best": -1.0})
 
-    train_docs, tstats = load_traces(traces / "train.jsonl", args.seq_len, args.train_limit, args.seed, expect)
-    dev_docs, dstats = load_traces(traces / "dev.jsonl", args.seq_len, expect=expect)
+    train_docs, tstats = load_traces(traces / "train.jsonl", args.seq_len, args.train_limit, args.seed, expect,
+                                     keep_degenerate=args.keep_degenerate)
+    dev_docs, dstats = load_traces(traces / "dev.jsonl", args.seq_len, expect=expect, keep_degenerate=args.keep_degenerate)
     dev_docs = sorted(dev_docs, key=lambda d: d["id"])[:: max(1, len(dev_docs) // args.eval_docs)][:args.eval_docs]
     packs_per_epoch = len(pack(train_docs, args.seq_len, random.Random(0))) // world
     total_steps = packs_per_epoch * args.epochs * args.reuse
@@ -273,17 +367,16 @@ def main(argv=None):
     if args.max_steps:
         total_steps = min(total_steps, args.max_steps)
     for d in drafters:
-        d["opts"] = build_optimizers(d["module"], d["recipe"], args)
-        warm = max(1, int(args.warmup * total_steps))
-        d["scheds"] = [torch.optim.lr_scheduler.LambdaLR(
-            opt, lambda s, warm=warm: (s + 1) / warm if s < warm else
-            0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total_steps - warm)))) for opt in d["opts"]]
+        d["opts"] = build_optimizers(d["module"], d["recipe"], args, given)
+        shape = lr_shape(d["recipe"], recipe_value(d["recipe"], "warmup", args, given), total_steps)
+        d["scheds"] = [torch.optim.lr_scheduler.LambdaLR(opt, shape) for opt in d["opts"]]
     log(json.dumps({"model": args.model, "target": args.target, "feat_layers": feat_layers, "world": world,
                     "train": tstats, "dev_eval_docs": len(dev_docs),
                     "packs_per_rank_epoch": packs_per_epoch, "total_steps": total_steps, "epochs": epochs,
                     "drafters": {d["name"]: {"layers": d["layers"], "d_weights": d["d_weights"],
-                                             "recipe": d["recipe"], "heads": d["heads"],
-                                             "optimizers": [type(o).__name__ for o in d["opts"]],
+                                             "recipe": d["recipe"], "heads": d["heads"], "dflash2": d["dflash2"],
+                                             "optimizers": {type(o).__name__: o.defaults["lr"] for o in d["opts"]},
+                                             "k_max": args.k_max,
                                              "params_M": round(d["params"] / 1e6, 1)}
                                  for d in drafters}}))
 
@@ -321,8 +414,10 @@ def main(argv=None):
                         e[0] += att
                         e[1] += ok
                         e[2] += torch.stack([m["native_ok"][b.valid].sum(), b.valid.sum()]).float()
-                        if "overlap" in m:
+                        if "confidence_error" in m:
                             e[3] += torch.stack([m["overlap"], m["confidence_error"], m["n_valid"]]).float()
+                        elif "recall" in m:  # dflash2: the head's top K holds the target's token; its top 1 is it
+                            e[3] += torch.stack([m["recall"], m["unary_ok"], m["n_valid"]]).float()
                         e[4] += torch.stack([loss.float() * m["n_valid"], m["n_valid"]])
         if distributed:
             for v in acc.values():
@@ -345,6 +440,10 @@ def main(argv=None):
                     slots = dist_stats[2].clamp(min=1)
                     rows[f"d{depth}"].update(overlap=(dist_stats[0] / slots).item(),
                                              confidence_abs_error=(dist_stats[1] / slots).item())
+                elif d["recipe"] == "dflash2":  # over every slot: the head alone, before the selector
+                    slots = dist_stats[2].clamp(min=1)
+                    rows[f"d{depth}"].update(candidate_recall=(dist_stats[0] / slots).item(),
+                                             unary_top1=(dist_stats[1] / slots).item())
             results[d["name"]] = rows
             d["module"].train()
             key = [f"d{x}" for x in sorted(d["d_weights"])]
@@ -357,6 +456,8 @@ def main(argv=None):
                     f"val_loss={v['val_loss']:.4f}"
                     + (f" overlap={v['overlap']:.3f} conf_err={v['confidence_abs_error']:.3f}"
                        if "overlap" in v else "")
+                    + (f" recall={v['candidate_recall']:.3f} unary={v['unary_top1']:.3f}"
+                       if "candidate_recall" in v else "")
                     for k, v in rows.items()))
         if rank == 0:
             (out / f"eval_{tag}.json").write_text(json.dumps(results, indent=2))
@@ -370,6 +471,7 @@ def main(argv=None):
         torch.save({"model": d["module"].state_dict(), "cfg": d["cfg"].to_dict(), "feat_layers": feat_layers,
                     "d_weights": d["d_weights"], "recipe": d["recipe"],
                     "heads": d["heads"] and {key: d["heads"][key] for key in ("rank", "type", "sample_from_anchor")},
+                    "dflash2": d["dflash2"] and {key: d["dflash2"][key] for key in d["dflash2"] if key != "vocab"},
                     "k_max": args.k_max, "learn_mask": True, "mask_token": args.mask_token,
                     "input_format": INPUT_FORMAT, "target": args.model, "target_variant": args.target,
                     "target_spec": args.target_path, "window": args.window if args.target == "w64" else None,

@@ -192,7 +192,9 @@ class LoopedDFlashAdapter:
             context_weights.extend(weights[a + x + "_proj.weight"] for x in ("k", "v"))
         self.context_kv = tensor(torch.cat(context_weights))
         self.context_k_norm = torch.stack([x.k_norm for x in self.layers])
-        shape = (self.num_layers, max_len, self.num_kv_heads, self.head_dim)
+        # Fast-grid padding writes one scratch row. Keep cache addresses stable across graph captures.
+        cache_rows = max_len + int(self.use_cuda_graph)
+        shape = (self.num_layers, cache_rows, self.num_kv_heads, self.head_dim)
         # FA3 reads V rows past a sequence's length within a tile; keep unwritten rows finite.
         self.k_cache = torch.zeros(shape, device=self.device, dtype=dtype)
         self.v_cache = torch.zeros_like(self.k_cache)

@@ -19,11 +19,10 @@ for a Dory checkpoint (default w64).
 
 Inkling2 (inkling-2-mini, inkling-2-mini-varloop, or a checkpoint of model_type inkling2_loop) runs
 without a vLLM engine, on its own tree runner (the static runner on tensor
-cores by default, as scripts/benchmark.py; --humming DIR puts a directory of
-humming-kernels >= 0.1.20 first on the import path, for its packed experts).
-Its target is original (per-loop KV): it has no KV sharing. The registry has
-the DSpark drafter of inkling-2-mini-varloop and none for inkling-2-mini yet
-(pass --drafter or --block-size 1). Its EOS ids are fixed to [200006].
+cores by default, as scripts/benchmark.py). Use scripts/inkling-python for packed
+expert GEMMs. Its target is original (per-loop KV). inkling-2-mini-varloop defaults
+to its DFlash-2 drafter; inkling-2-mini has no registry drafter (pass --drafter or
+--block-size 1).
 
 The prompt is rendered as scripts/build_prompts.py renders the benchmark
 prompts: with the chat template's defaults (no <think> for Ouro, whose template
@@ -42,6 +41,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))  # training.common.registry reads configs/models.json
 from training.common import registry  # noqa: E402
 from training.common.chat import render_inkling2, system_messages  # noqa: E402
+from training.common.cli import check_sampling_args  # noqa: E402
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -61,19 +61,22 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--block-size", type=int, help="override the block size (1: no drafter)")
-    parser.add_argument("--drafter-kind", choices=registry.DRAFTER_KINDS,
+    parser.add_argument("--drafter-type", choices=registry.DRAFTER_TYPES,
                         help="registry names only: the drafter of the target to run, dflash (the paper's; the default "
-                        "where the model has one) or dspark; an export given by --drafter tells its own kind")
+                        "where the model has one), dspark or dflash2; with --drafter the type is read from the drafter's "
+                        "config.json file")
+    parser.add_argument("--drafter-kind", dest="drafter_type", choices=registry.DRAFTER_TYPES,
+                        help=argparse.SUPPRESS)  # the earlier name of --drafter-type
     parser.add_argument("--kv-policy", choices=("w64", "native"),
                         help="Dory only: w64 last-loop sharing or native per-loop KV; set by --target for "
                         "dory1.0-4b, w64 by default for a Dory checkpoint given by path or id")
-    parser.add_argument("--humming", type=Path, metavar="DIR",
-                        help="Inkling2 only: directory of humming-kernels >= 0.1.20 (uv pip install --target DIR "
-                        "--no-deps humming-kernels==0.1.20), put first on the import path")
     args = parser.parse_args(argv)
+    check_sampling_args(parser, args)
+    if args.max_total_tokens < 1:
+        parser.error("--max-total-tokens must be positive")
     try:
         resolved = registry.serving(args.model, args.target, revision=args.revision, drafter=args.drafter,
-                                    kv_policy=args.kv_policy, drafter_kind=args.drafter_kind,
+                                    kv_policy=args.kv_policy, drafter_type=args.drafter_type,
                                     with_drafter=args.block_size != 1)
     except ValueError as error:
         parser.error(str(error))
@@ -87,8 +90,6 @@ def main(argv=None) -> None:
     args = parse_args(argv)
     print(f"target {args.model}" + (f"@{args.revision}" if args.revision else "") + f", drafter {args.drafter}, "
           f"kv_policy {args.kv_policy or 'from config.json'}", file=sys.stderr)
-    if args.humming:
-        sys.path.insert(0, str(args.humming))
     from vllm.v1.spec_decode.twodsd import TwoDSD
 
     engine = TwoDSD(args.model, args.drafter, max_model_len=args.max_total_tokens,
@@ -103,7 +104,7 @@ def main(argv=None) -> None:
         prompt_ids = engine.tokenizer.encode(text, add_special_tokens=False)
     # Fixed EOS ids of the family (Inkling2), or None: the engine reads the checkpoint's EOS ids.
     [result] = engine.generate([prompt_ids], max_total_tokens=args.max_total_tokens,
-                               temperature=args.temperature, top_p=args.top_p, warmup_requests=1,
+                               temperature=args.temperature, top_p=args.top_p,
                                eos_token_ids=registry.eos_token_ids(family))
     output = result["output_ids"]
     print(engine.tokenizer.decode(output, skip_special_tokens=False))

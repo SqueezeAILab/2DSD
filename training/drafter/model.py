@@ -35,6 +35,9 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEm
 
 from speculators.losses import resolve_loss_config
 from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
+from speculators.models.dflash2.metrics import compute_metrics as dflash2_metrics
+from speculators.models.dflash2.metrics import selector_training_candidates
+from speculators.models.dflash2.model_definitions import CandidateSelector, Qwen3DFlash2DecoderLayer
 from speculators.models.dspark.metrics import compute_metrics as dspark_metrics
 from speculators.models.dspark.model_definitions import ConfidenceHead, MarkovHead
 from speculators.models.utils import flatten_rope_parameters
@@ -46,7 +49,7 @@ from .blocks import block_labels, build_context_inputs, build_context_mask
 MASK_TOKEN = 16  # embedding row that initialises the learned mask (Ouro <empty_output>, never generated)
 DORY_MASK_TOKEN = 999  # Dory's reserved <SPECIAL_999>, never emitted; also its exported mask_token_id
 LOSS = "ce-dpace"
-RECIPES = ("ce-dpace", "dspark")
+RECIPES = ("ce-dpace", "dspark", "dflash2")
 # DSpark as speculators trains it (its published Qwen3 and Kimi K3 recipes): 0.1 CE on the target's argmax
 # + 0.9 TV to the target's distribution + 1.0 BCE of the confidence head against 1 - TV, each slot weighted
 # exp(-slot / gamma) (gamma 4 for a block of 8) and the sum divided by the number of slots; Muon on the 2-D
@@ -55,6 +58,23 @@ DSPARK = {"loss": {"ce": 0.1, "tv": 0.9}, "gamma": 4.0, "confidence_alpha": 1.0,
           "markov_rank": 256, "markov_head": "vanilla",
           "muon_lr": 3e-3, "muon_momentum": 0.95, "muon_weight_decay": 0.1, "lr": 6e-4, "weight_decay": 0.0}
 MARKOV_HEADS = ("vanilla", "gated", "rnn")
+# DFlash-2 as speculators trains it (the defaults of its training CLI for dflash2): the DFlash backbone with a
+# two-tap grouped dynamic causal convolution before and after every attention and MLP sublayer, and a candidate
+# selector that re-scores the head's top 16 tokens of a slot by the token before it (two V x 256 codebooks and one
+# projection of the slot's state). Loss: KL to the target's distribution on the head's logits plus 1.0 x a 16-way
+# cross-entropy on the selector's scores of those candidates (the target's token takes the last place when it is
+# not among them), under teacher forcing, each slot weighted exp(-slot / gamma). Muon on the 2-D weights and
+# AdamW on the rest, both at 1e-3 (weight decay 0.1 and 0.01), the rate rising over the first 1% of the steps and
+# then falling linearly to zero. Blocks of 8 (the given token and 7 drafted ones), which its slot weights are made
+# for, and 20 epochs.
+DFLASH2 = {"loss": {"kl_div": 1.0}, "gamma": 4.0, "selector_alpha": 1.0, "selector_rank": 256, "selector_top_k": 16,
+           "conv_kernel": 2, "conv_group": 16, "k_max": 8,
+           "muon_lr": 1e-3, "muon_momentum": 0.95, "muon_weight_decay": 0.1, "lr": 1e-3, "weight_decay": 0.01,
+           "warmup": 0.01, "epochs": 20}
+# --drafter-type: the recipe a type trains with, and the block length and epochs of its released drafters.
+DRAFTER_TYPES = {"dflash": {"recipe": "ce-dpace", "k_max": 16, "epochs": 6},
+                 "dspark": {"recipe": "dspark", "k_max": 8, "epochs": 10},
+                 "dflash2": {"recipe": "dflash2", "k_max": DFLASH2["k_max"], "epochs": DFLASH2["epochs"]}}
 
 
 # speculators 0.9.0 calls flex_attention eagerly, which materializes dense scores (24 GiB for one
@@ -117,13 +137,21 @@ def drafter_config(num_layers, target_config):
 
 
 class DepthDFlash(nn.Module):
-    """heads = {"vocab", "rank", "type"} adds DSpark's Markov and confidence heads over the head's vocabulary."""
+    """heads = {"vocab", "rank", "type"} adds DSpark's Markov and confidence heads over the head's vocabulary.
+    dflash2 = {"vocab", "slots", "selector_rank", "selector_top_k", "conv_kernel", "conv_group"} makes it DFlash-2:
+    speculators' layers with local convolutions inside blocks of `slots` query rows, and its candidate selector."""
 
-    def __init__(self, cfg, n_feat_layers, init_std=0.02, heads=None):
+    def __init__(self, cfg, n_feat_layers, init_std=0.02, heads=None, dflash2=None):
         super().__init__()
         H = cfg.hidden_size
         self.cfg = cfg
-        self.layers = nn.ModuleList(Qwen3DFlashDecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers))
+        if dflash2:
+            layer = lambda i: Qwen3DFlash2DecoderLayer(cfg, i, block_size=dflash2["slots"],
+                                                        conv_kernel_size=dflash2["conv_kernel"],
+                                                        conv_group_size=dflash2["conv_group"])
+        else:
+            layer = lambda i: Qwen3DFlashDecoderLayer(cfg, i)
+        self.layers = nn.ModuleList(layer(i) for i in range(cfg.num_hidden_layers))
         self.fc = nn.Linear(n_feat_layers * H, H, bias=False)
         self.hidden_norm = Qwen3RMSNorm(H, eps=cfg.rms_norm_eps)
         self.norm = Qwen3RMSNorm(H, eps=cfg.rms_norm_eps)
@@ -137,7 +165,15 @@ class DepthDFlash(nn.Module):
         for mod in self.modules():
             if isinstance(mod, nn.Linear):
                 nn.init.normal_(mod.weight, std=init_std)
-        # speculators builds its DSpark heads after the backbone's initialisation; they keep their own.
+        # speculators builds its heads after the backbone's initialisation; they keep their own. Its DFlash-2
+        # convolutions start as the identity (the layer is then DFlash's), which the loop above undid.
+        self.candidate_selector = None
+        if dflash2:
+            for mod in self.layers:
+                mod.reset_convolutions()
+            self.candidate_selector = CandidateSelector(vocab_size=dflash2["vocab"], hidden_size=H,
+                                                        rank=dflash2["selector_rank"],
+                                                        top_k=dflash2["selector_top_k"], initializer_range=init_std)
         self.markov_head = self.confidence_head = None
         if heads:
             self.markov_head = MarkovHead(verifier_vocab_size=heads["vocab"], draft_vocab_size=heads["vocab"],
@@ -184,22 +220,48 @@ def dspark_loss(logits, target_logits, confidence, valid, recipe=DSPARK):
                           per_position_loss_weight="fixed-exp-decay", sample_from_anchor=True)
 
 
+def dflash2_loss(unary, target_logits, candidate_ids, candidate_logits, target_positions, contains, valid,
+                 recipe=DFLASH2):
+    """speculators' DFlash-2 loss and metrics over drafted slots.
+
+    unary and target_logits [NB, S, V] are the head's logits on the drafter's states and the target's, for the S
+    drafted tokens of each block; candidate_ids and candidate_logits [NB, S, K] the selector's training candidates
+    and its scores of them, target_positions [NB, S] the place of the target's token among them and contains
+    [NB, S] whether the head's own top K held it; valid [NB, S] the tokens that count. The slot weights and the
+    normalisation are those of dspark_loss.
+    """
+    blocks, slots, _vocab = unary.shape
+    kind = "fused" if unary.is_cuda else "eager"
+    flat = lambda x: x.reshape(1, blocks * slots, *x.shape[2:])
+    return dflash2_metrics(unary_logits=flat(unary), targets=flat(target_logits),
+                           training_candidate_ids=flat(candidate_ids), candidate_logits=flat(candidate_logits),
+                           target_positions=flat(target_positions), contains_target=flat(contains),
+                           loss_mask=flat(valid), block_size=slots, top_k=candidate_ids.shape[-1],
+                           sample_from_anchor=True,
+                           loss_config=resolve_loss_config(json.dumps(recipe["loss"]), kind),
+                           tv_loss_fn=resolve_loss_config("tv", kind)["tv"][0], gamma=recipe["gamma"],
+                           selector_loss_alpha=recipe["selector_alpha"],
+                           per_position_loss_weight="fixed-exp-decay")
+
+
 def drafter_forward(drafter, target, p, b, R, k_max, n_total=None, recipe=LOSS, anchor_predicts=False):
     """The drafter's loss over valid block slots, and per-slot correctness against the target's argmax.
 
     "ce-dpace": CE on the target's last-loop argmax with D-PACE slot weights (speculators' DFlash default)
     over the chain-masked slots. "dspark": dspark_loss over every drafted token of the block, in the slot
-    layout anchor_predicts selects (training.drafter.blocks). n_total normalizes the loss when blocks are
-    split into micro-batches. The returned correctness and its `valid` cover the
-    chain-masked slots under either recipe: there the trace tokens that teacher forcing feeds the Markov head
-    are the tokens a correct greedy draft has produced, so the counts are greedy acceptance.
+    layout anchor_predicts selects (training.drafter.blocks). "dflash2": dflash2_loss over every drafted token,
+    the selector scoring the head's top candidates of a slot given the trace token before it. n_total normalizes
+    the loss when blocks are split into micro-batches. The returned correctness and its `valid` cover the
+    chain-masked slots under every recipe: there the trace tokens that teacher forcing feeds the Markov head or
+    the selector are the tokens a correct greedy draft has produced, so the counts are greedy acceptance (for
+    dflash2 a token counts only when the head's own top candidates hold it, as at run time).
     """
     if recipe not in RECIPES:
         raise ValueError(f"unknown drafter recipe {recipe!r}; supported: {', '.join(RECIPES)}")
-    dspark = recipe == "dspark"
+    dspark, dflash2 = recipe == "dspark", recipe == "dflash2"
     if anchor_predicts and not dspark:
         raise ValueError("only the dspark recipe drafts from the given token's slot")
-    inp = build_context_inputs(p, b, R, k_max, chain=not dspark, anchor_predicts=anchor_predicts)
+    inp = build_context_inputs(p, b, R, k_max, chain=not (dspark or dflash2), anchor_predicts=anchor_predicts)
     block_mask, _ = build_context_mask(p, b, R, k_max, anchor_predicts=anchor_predicts)
     ctx_raw = p.feats.reshape(-1, p.feats.shape[-1])[None]
     position_ids = torch.cat([p.pos.repeat(R), inp["q_pos"]])[None]
@@ -212,14 +274,18 @@ def drafter_forward(drafter, target, p, b, R, k_max, n_total=None, recipe=LOSS, 
     extra = {}
     with torch.autocast("cuda", dtype=torch.bfloat16):
         hidden = drafter(ctx_raw, q_emb, inp["q_is_mask"], position_ids, block_mask)[0]
-        if dspark:  # drafted token i follows the trace token at a + i: the given token, then the trace
+        if dspark or dflash2:  # drafted token i follows the trace token at a + i: the given token, then the trace
             previous = inp["q_tok"].view(-1, inp["S"])[:, :k_max - 1]
+        if dspark:
             logits, confidence = module.head_outputs(hidden[inp["q_index"]], previous, target.lm_head)
+        elif dflash2:
+            drafted = hidden[inp["q_index"]]
+            logits = raw = target.lm_head(drafted)  # the head's logits before any cap: what the selector corrects
         else:
             logits = target.lm_head(hidden[inp["q_index"][sel]])
         if cap:
             logits = softcap(logits, cap)
-    if dspark:
+    if dspark or dflash2:
         slots = torch.arange(k_max - 1, device=sel.device)[None, :]
         positions = (b.a[:, None] + 1 + slots).clamp(0, p.input_ids.numel() - 1)  # the labels' positions
         with torch.no_grad():  # in parts into one tensor: a readout holds several [rows, V] tensors at once
@@ -228,11 +294,28 @@ def drafter_forward(drafter, target, p, b, R, k_max, n_total=None, recipe=LOSS, 
             flat = target_logits.view(-1, logits.shape[-1])
             for start in range(0, states.shape[0], 256):
                 flat[start:start + 256] = target.readout_logits(states[start:start + 256])
+    if dspark:
         mean, metrics = dspark_loss(logits.float(), target_logits, confidence.float(), sel)
         total = mean * n_valid  # speculators divides by the valid slots of this forward
         accept = block_labels(p, b, k_max)[1]
         correct = (logits.argmax(-1) == target_logits.argmax(-1)) & accept
         extra = {"overlap": metrics["accept_rate_sum"], "confidence_error": metrics["confidence_abs_error_sum"]}
+    elif dflash2:
+        selector = module.candidate_selector
+        with torch.no_grad():  # the candidates of a slot are the head's top K (a cap keeps their order)
+            wanted = target_logits.argmax(-1)
+            candidates = raw.float().topk(selector.top_k, dim=-1).indices
+            ids, places, contains = selector_training_candidates(candidates, wanted)
+        scores = selector.score_candidates(raw.float(), drafted.float(), previous, ids)
+        if cap:  # after the correction, as the head's logits are capped
+            scores = softcap(scores, cap)
+        mean, metrics = dflash2_loss(logits.float(), target_logits, ids, scores.float(), places, contains, sel)
+        total = mean * n_valid
+        accept = block_labels(p, b, k_max)[1]
+        chosen = ids.gather(-1, scores.argmax(-1, keepdim=True))[..., 0]
+        correct = (chosen == wanted) & contains & accept
+        extra = {"overlap": metrics["accept_rate_sum"], "recall": (contains & sel).sum(),
+                 "unary_ok": ((raw.argmax(-1) == wanted) & sel).sum()}
     else:
         labels = inp["labels"][sel]
         ce = F.cross_entropy(logits.float(), labels, reduction="none")

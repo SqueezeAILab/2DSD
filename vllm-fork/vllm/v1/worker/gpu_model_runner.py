@@ -767,6 +767,7 @@ class GPUModelRunner(
         # step contains native prompt prefill. Read by models/shared_attention.py.
         self.loop_kv_decode_lengths = None
         self.loop_kv_prefill_active = None
+        self.loop_kv_prefill_only = False
         if getattr(self.model_config.hf_config, "loopedtf_kv_policy", "full") != "full":
             self.loop_kv_decode_lengths = self._make_buffer(
                 self.max_num_reqs, dtype=torch.int64
@@ -2007,6 +2008,7 @@ class GPUModelRunner(
             self.loop_kv_decode_lengths.np.fill(-1)
             self.loop_kv_decode_lengths.np[:num_reqs] = np.where(decode, computed, -1)
             self.loop_kv_prefill_active = bool(prefill.any())
+            self.loop_kv_prefill_only = self.loop_kv_prefill_active and not decode.any()
             self.loop_kv_decode_lengths.copy_to_gpu()
 
         # Calculate M-RoPE positions.
@@ -4439,6 +4441,7 @@ class GPUModelRunner(
                     else None
                 ),
                 loop_kv_prefill_active=self.loop_kv_prefill_active,
+                loop_kv_prefill_only=self.loop_kv_prefill_only,
             ),
             record_function_or_nullcontext("gpu_model_runner: forward"),
             self.maybe_get_kv_connector_output(
@@ -5864,6 +5867,7 @@ class GPUModelRunner(
         if self.loop_kv_decode_lengths is not None:
             self.loop_kv_decode_lengths.gpu.fill_(-1)
         self.loop_kv_prefill_active = None
+        self.loop_kv_prefill_only = False
         mm_config = self.vllm_config.model_config.multimodal_config
         if mm_config and mm_config.mm_encoder_only:
             # The current dummy run only covers LM execution, so we can skip it.

@@ -15,6 +15,11 @@ with the confidence head's acceptance probability. Its block is the same anchor 
 export sets sample_from_anchor (the DSpark paper's block): then the anchor's slot predicts the first
 drafted token and a request for k - 1 drafted tokens runs k - 1 slots, the anchor and k - 2 masks. The
 padded grid graphs cover only the former.
+
+A DFlash-2 export (loopedtf_drafter.dflash2) runs speculators' DFlash-2 layers: a grouped dynamic causal
+convolution over a block's rows before and after every attention and MLP sublayer. Its candidate selector
+then decides the drafted tokens left to right among the head's top candidates of each slot, by the token
+before it. The block is the anchor and k - 1 masks, in every path.
 """
 
 from collections import OrderedDict
@@ -28,6 +33,8 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+from vllm.v1.spec_decode.looped_worker_resources import capture_graph
 
 from .looped_dflash import DraftResult, LoopedDFlashAdapter
 
@@ -45,6 +52,7 @@ class _ContextInputs:
     keep: torch.Tensor
     layouts: tuple[tuple[int, int], ...]
     prefix_len: int
+    slots: torch.Tensor | None = None  # DFlash-2: each query row's place in its block
 
     @property
     def query_rows(self):
@@ -81,7 +89,8 @@ class _GridInputs:
 class _GridGraph:
     inputs: _GridInputs
     graph: Any
-    logits: torch.Tensor          # [L*(K-1), V]
+    logits: torch.Tensor          # [L*(K-1), V]; the slots' backbone states for DSpark heads and DFlash-2
+    ids: torch.Tensor | None = None  # [L*(K-1)] DFlash-2: the tokens its selector decided
 
 
 @dataclass(frozen=True)
@@ -95,6 +104,7 @@ class _FastGrid:
     head: torch.Tensor | None          # [V', H] logits weight, or None for the adapter's lm_head callable
     head_scale: torch.Tensor | None    # [V'] scale applied to the logits after the GEMM
     vocab_ids: torch.Tensor | None     # [V'] token ID of each head row; None for the whole vocabulary
+    defer_logits: bool                 # retain a shape's full logits only after a caller asks for them
 
 
 @dataclass
@@ -190,9 +200,96 @@ class _DSparkHeads:
 
 
 @dataclass
+class _DFlash2:
+    """speculators' DFlash-2 parts of an export: the grouped dynamic causal convolutions around every layer's
+    attention and MLP, and the candidate selector."""
+
+    taps: int                     # rows a convolution reads: a row and the taps - 1 before it in its block
+    group: int                    # channels sharing one dynamic kernel
+    top_k: int                    # candidates of a slot: the head's best tokens
+    convs: tuple                  # per layer, for (attention, MLP): (static kernels [2, taps, H], projection)
+    predecessor: torch.Tensor     # [V, r] selector codebook of the token before a slot
+    successor: torch.Tensor       # [V, r] selector codebook of a candidate
+    projection: torch.Tensor      # [r, H] FP32, of a slot's backbone state
+    native: bool                  # the convolution and the walk as single kernels
+
+    @classmethod
+    def load(cls, weights, settings, layers, hidden_size, device, dtype, native):
+        """From an export's tensors and its loopedtf_drafter.dflash2 settings."""
+        taps, group = int(settings["conv_kernel_size"]), int(settings["conv_group_size"])
+        get = lambda name: weights[name].detach().to(device=device, dtype=dtype).contiguous()
+        convs = tuple(tuple((get(f"layers.{i}.{part}_conv.base_kernel"),
+                             get(f"layers.{i}.{part}_conv.kernel_projection.weight"))
+                            for part in ("attention", "mlp")) for i in range(layers))
+        parts = cls(taps, group, int(settings["selector_top_k"]), convs,
+                    get("candidate_selector.predecessor_codebook"), get("candidate_selector.successor_codebook"),
+                    get("candidate_selector.hidden_projection.weight").float(), native)
+        shapes = ((2, taps, hidden_size), (2 * taps * (hidden_size // group), hidden_size))
+        rank = settings["selector_rank"]
+        if (hidden_size % group or any(tuple(x.shape) != shape for conv in convs for part in conv
+                                       for x, shape in zip(part, shapes))
+                or parts.predecessor.shape != parts.successor.shape or parts.predecessor.shape[1] != rank
+                or tuple(parts.projection.shape) != (rank, hidden_size) or parts.top_k > parts.successor.shape[0]):
+            raise ValueError("Unsupported DFlash-2 export")
+        return parts
+
+    def prepare(self, layer, part, x, slots):
+        """Before a layer's attention (part 0) or MLP (part 1): its input rows [n, H], convolved, and the
+        dynamic kernels of both sides, which ``finish`` reads. ``slots`` [n] is each row's place in its
+        block: a row reads itself and the rows before it in the block."""
+        base, projection = self.convs[layer][part]
+        kernels = F.linear(x, projection)
+        return self._conv(x, kernels, base[0], slots, 0), kernels
+
+    def finish(self, layer, part, x, kernels, slots):
+        """After that sublayer: its output rows [n, H], convolved with the kernels of ``prepare``."""
+        return self._conv(x, kernels, self.convs[layer][part][0][1], slots, 1)
+
+    def _conv(self, x, kernels, base, slots, side):
+        if self.native:
+            from .looped_dflash_ops import grouped_conv
+
+            return grouped_conv(x, kernels, base, slots, side, self.group)
+        rows = x.shape[0]
+        grouped = x.view(rows, -1, self.group)
+        delta = kernels.view(rows, 2, self.taps, -1)[:, side]
+        out = torch.zeros_like(grouped)
+        for tap in range(self.taps):  # speculators' grouped_dynamic_conv, with the blocks' own boundaries
+            shifted = torch.cat((grouped.new_zeros(tap, *grouped.shape[1:]), grouped))[:rows]
+            coefficient = base[tap].view(1, -1, self.group) + delta[:, tap, :, None]
+            out = out + shifted * coefficient * (slots >= tap).view(-1, 1, 1)
+        return out.view(rows, -1)
+
+    def candidates(self, logits, hidden):
+        """Of slots with the head's logits [n, V] and backbone states [n, H]: the logits [n, K] and token IDs
+        [n, K] of each slot's candidates, best first, and the projection [n, r] of its state. FP32, as the
+        selector was trained."""
+        values, ids = logits.topk(self.top_k, dim=-1)
+        return values.float(), ids, F.linear(hidden.float(), self.projection)
+
+    def walk(self, values, ids, projected, heads, scores=False):
+        """The selector over B blocks of S slots (``candidates`` as [B, S, ...]), left to right: a slot's
+        token is its candidate with the best logit plus transition score from the token before it, which is
+        ``heads`` [B] for the first slot. Returns the tokens [B, S] and, with ``scores``, every slot's
+        corrected candidate logits [B, S, K]."""
+        if self.native and not scores:
+            from .looped_dflash_ops import candidate_walk
+
+            return candidate_walk(values, ids, projected, self.predecessor, self.successor, heads), None
+        previous, tokens, corrected = heads, [], []
+        for slot in range(ids.shape[1]):
+            context = self.predecessor[previous].float() * projected[:, slot]
+            corrected.append(values[:, slot] + (self.successor[ids[:, slot]].float() * context[:, None]).sum(-1))
+            previous = ids[:, slot].gather(1, corrected[-1].argmax(-1, keepdim=True))[:, 0]
+            tokens.append(previous)
+        return torch.stack(tokens, 1), torch.stack(corrected, 1) if scores else None
+
+
+@dataclass
 class _DSparkLoop:
     """The slot loop of ``count`` blocks of the same length as one CUDA graph: the backbone states of the
-    blocks' slots and the token before each block go in, the drafted tokens and confidences come out."""
+    blocks' slots and the token before each block go in, the drafted tokens and (DSpark) confidences come
+    out. A DFlash-2 drafter's candidate selector runs as such a graph too."""
 
     hidden: torch.Tensor                     # [count * slots, H], blocks in order
     head: torch.Tensor                       # [count]
@@ -201,12 +298,15 @@ class _DSparkLoop:
     graph: Any = None
 
 
-def drafting_grid(loops: int, block: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+def drafting_grid(loops: int, block: int, *, full_depth_only: bool = False) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Default padded drafting grid: leaves per call and span rows per leaf.
 
     A finalized schedule keeps at most (R - 1) * k in-flight positions under a drafting parent, so spans
     run from 0 to that bound in steps of k / 2. Up to eight leaves are drafted together.
     """
+    if full_depth_only:
+        # Full-depth block drafting opens one block after each verified prefix. Its parent has no in-flight span.
+        return (1,), (0,)
     step = max(1, block // 2)
     return (1, 2, 3, 4, 6, 8), tuple(range(0, (loops - 1) * block + 1, step))
 
@@ -222,9 +322,11 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
     """
 
     input_format = "loop-context"
+    # Projected verified features are wholly represented by the per-layer K/V cache.
+    accepts_incremental_features = True
 
-    def __init__(self, *args, fast_grid: Mapping[str, Any] | bool | None = None, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, config, weights, *args, fast_grid: Mapping[str, Any] | bool | None = None, **kwargs):
+        super().__init__(config, weights, *args, **kwargs)
         self._context_graphs: dict[tuple, _ContextGraph] = {}
         self._context_shape_counts: OrderedDict = OrderedDict()
         self._context_rejections: OrderedDict = OrderedDict()
@@ -242,10 +344,18 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         self.grid_eager = False  # run grid calls with the same padded layout but no graph (bitwise checks)
         self._fast: _FastGrid | None = None  # configure_fast_grid
         self.dspark: _DSparkHeads | None = None  # from_export; the query passes then return backbone states
+        self.dflash2: _DFlash2 | None = None     # a DFlash-2 export's convolutions and selector; likewise
         self.first_slot = 1  # the first block row that predicts: 0 when the anchor's slot drafts (DSpark)
-        self.readout: Callable | None = None     # with DSpark heads: the logits callable
+        self.readout: Callable | None = None     # with DSpark heads or DFlash-2's selector: the logits callable
         self._dspark_loops: dict[tuple[int, int], _DSparkLoop] = {}
-        self._draft_vocabulary: tuple | None = None  # configure_draft_vocabulary: (ids, readout, w2 rows)
+        drafter = self.config.get("loopedtf_drafter", {})
+        if drafter.get("dflash2"):
+            if drafter.get("dspark"):
+                raise ValueError("An export is a DSpark drafter or a DFlash-2 one")
+            self.dflash2 = _DFlash2.load(weights, drafter["dflash2"], self.num_layers, self.hidden_size,
+                                         self.device, self.dtype, self.native)
+            # The selector reads the slots' backbone states and the head's logits of them.
+            self.readout, self.lm_head = self.lm_head, _states
         self._fast_host = self._fast_upload = None
         self.stats.update({
             "context_graph_captures": 0, "context_graph_replays": 0,
@@ -264,7 +374,8 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
 
     @classmethod
     def from_export(cls, path, *, fast_grid: Mapping[str, Any] | bool | None = None,
-                    **kwargs) -> "ContextDFlashAdapter":
+                    ordinary_dflash_grid: bool = False, **kwargs) -> "ContextDFlashAdapter":
+        """Load a loop-context export. Native workers may optimize the ordinary DFlash drafting grid."""
         adapter = super().from_export(path, **kwargs)
         drafter = adapter.config.get("loopedtf_drafter", {})
         if drafter.get("input_format") != "loop-context":
@@ -275,6 +386,9 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
             adapter.first_slot = 0 if drafter["dspark"]["sample_from_anchor"] else 1
             # The heads read the slots' backbone states, so the query passes return those.
             adapter.readout, adapter.lm_head = adapter.lm_head, _states
+        if fast_grid is None and ordinary_dflash_grid and adapter.readout is None and adapter.use_cuda_graph:
+            # Keep every transform in the model's real logits callable and leave specialized readouts alone.
+            fast_grid = dict(fused_kernels=False, defer_logits=True)
         if fast_grid:
             adapter.configure_fast_grid(**({} if fast_grid is True else fast_grid))
         return adapter
@@ -282,7 +396,7 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
     def configure_fast_grid(self, *, prefix_rows: int | None = None, fused_kernels: bool = True,
                             joint_attention: bool = False, merge_projection: bool = False,
                             head_weight: torch.Tensor | None = None, head_scale: torch.Tensor | None = None,
-                            vocab_ids: torch.Tensor | None = None) -> None:
+                            vocab_ids: torch.Tensor | None = None, defer_logits: bool = False) -> None:
         """Run grid calls through the fast graphs. Off unless called; call it before prewarm_grid.
 
         A fast graph never reads a key-less sequence, so FlashAttention runs without the empty-row masks;
@@ -309,6 +423,8 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
                          argmax (same token IDs) and the scaled logits are formed only for context_logits.
         vocab_ids        With head_weight: sorted token IDs the drafter may propose. Logits of other tokens
                          are not computed (context_logits reports -inf), which changes drafts outside it.
+        defer_logits     For ordinary DFlash, initially keep only the greedy IDs of each graph. A later
+                         context_logits call captures that shape once with its full logits retained.
 
         Calls outside the grid keep the layout path. Without native operators and CUDA graphs there is
         no grid and these options have no effect.
@@ -316,10 +432,13 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         prefix_rows = 8 if prefix_rows is None else int(prefix_rows)
         if prefix_rows < 0:
             raise ValueError("Invalid number of in-graph prefix rows")
+        if defer_logits and self.readout is not None:
+            raise ValueError("Only ordinary DFlash can defer its graph logits")
         if head_weight is None and (head_scale is not None or vocab_ids is not None):
             raise ValueError("A head scale or vocabulary needs the head weight")
-        if head_weight is not None and self.dspark is not None:
-            raise ValueError("DSpark heads read the slots' backbone states; keep the logits outside the graph")
+        if head_weight is not None and self.readout is not None:
+            raise ValueError("DSpark heads and DFlash-2's selector read the slots' backbone states; keep the "
+                             "logits outside the graph")
         head = scale = ids = None
         if head_weight is not None:
             if head_weight.ndim != 2 or head_weight.shape[1] != self.hidden_size:
@@ -338,22 +457,22 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
                 scale = None if scale is None else scale.index_select(0, ids)
             head = head.contiguous()
         self._fast = _FastGrid(prefix_rows, bool(fused_kernels), bool(joint_attention), bool(merge_projection),
-                               head, scale, ids)
+                               head, scale, ids, bool(defer_logits))
         self._fast_full_vocab = None if head_weight is None else head_weight.shape[0]
         self._grid_graphs.clear()  # captured for the previous setting
         # Fast grid calls whose new prefix rows went through the graph, or through the eager pass.
         self.stats.setdefault("grid_prefix_graph_calls", 0)
         self.stats.setdefault("grid_prefix_eager_calls", 0)
 
-    def _extend_prefix(self, prefix_features: torch.Tensor, prefix_len: int) -> None:
-        if not 1 <= prefix_len <= min(len(prefix_features), self.max_len):
+    def _extend_prefix(self, prefix_features: torch.Tensor, prefix_len: int, feature_start=0) -> None:
+        if not 1 <= prefix_len <= min(feature_start + len(prefix_features), self.max_len):
             raise ValueError("Invalid verified prefix length")
         self.truncate(prefix_len)
         start = self.cached_prefix
         if start == prefix_len:
             return
         keys, values = self._project_context(
-            prefix_features[start:prefix_len], self.positions[start:prefix_len]
+            prefix_features[start - feature_start:prefix_len - feature_start], self.positions[start:prefix_len]
         )
         self.k_cache[:, start:prefix_len] = keys
         self.v_cache[:, start:prefix_len] = values
@@ -396,6 +515,8 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         """Greedy drafts: k - 1 token IDs per request, none for k = 1."""
         if self.dspark is not None:
             return [DraftResult(tokens, confidence) for tokens, confidence, _ in self._dspark_outputs(requests)]
+        if self.dflash2 is not None:
+            return [DraftResult(tokens, None) for tokens, _ in self._dflash2_outputs(requests)]
         # Argmax allocates owned IDs outside the graph; avoid copying full-vocab
         # logits just to consume them immediately. A fast grid graph returns the IDs themselves.
         outputs, tokens = self._context_outputs(requests, owned=False, tokens=True)
@@ -424,11 +545,7 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
                 and sizes[0] > 0 and all(size == sizes[0] for size in sizes)):
             # Blocks of one length: the readout and the slots replay from a graph, with no host round trip
             # between slots. Blocks of several lengths and the logits take the loop below.
-            loop = self._dspark_loop(len(live), sizes[0])
-            torch.cat([states[i] for i in live], out=loop.hidden)
-            loop.head.copy_(torch.tensor([int(requests[i]["head"]) for i in live], device=self.device))
-            loop.graph.replay()
-            self.stats["graph_replays"] += 1
+            loop = self._replay_slots(requests, states, live)
             empty = torch.empty(0, device=self.device, dtype=torch.long)
             found = {i: n for n, i in enumerate(live)}
             # Copies: the graph's outputs are rewritten by the next call of this shape.
@@ -439,8 +556,7 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         rows = {i: [] for i in live}
         if live:
             hidden = torch.cat([states[i] for i in live])
-            ids, readout, w2 = (None, self.readout, None) if logits or not self._draft_vocabulary \
-                else self._draft_vocabulary
+            ids, readout, w2 = None, self.readout, None
             base = readout(hidden)  # every slot in one pass
             if not logits:
                 base = heads.draft_base(base)
@@ -467,59 +583,128 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         return [(torch.stack(tokens[i]), torch.stack(confidences[i]), torch.stack(rows[i]) if logits else None)
                 if i in tokens else (empty, None, None) for i in range(len(requests))]
 
+    def _replay_slots(self, requests, states, live):
+        """The slot loop's graph for the blocks ``live`` of one length, replayed on their states."""
+        loop = self._slot_loop(len(live), states[live[0]].shape[0])
+        torch.cat([states[i] for i in live], out=loop.hidden)
+        loop.head.copy_(torch.tensor([int(requests[i]["head"]) for i in live], device=self.device))
+        loop.graph.replay()
+        self.stats["graph_replays"] += 1
+        return loop
+
+    def _dflash2_outputs(self, requests, logits=False):
+        """DFlash-2 drafting: one backbone pass, the head's top candidates of every slot, then the candidate
+        selector slot after slot, each slot scoring its candidates by the token before it (the given token
+        for the first slot). Per request: token IDs [k - 1] and, with ``logits``, the selector's logits
+        [k - 1, V], which are -inf outside a slot's candidates. A grid graph holds all of it; a call on the
+        layout path runs the selector after its backbone pass.
+
+        The logits callable returns logits before any monotone cap: training capped the corrected ones."""
+        states, tokens = self._context_outputs(requests, owned=False, tokens=not logits)
+        empty = torch.empty(0, device=self.device, dtype=torch.long)
+        if tokens:  # a grid graph: it ran the selector too
+            return [(empty if x is None else x, None) for x in states]
+        live = [i for i, x in enumerate(states) if x is not None]
+        sizes = [states[i].shape[0] for i in live]
+        results = [(empty, None)] * len(requests)
+        if not live:
+            return results
+        if (not logits and self.use_cuda_graph and self.device.type == "cuda"
+                and all(size == sizes[0] for size in sizes)):
+            tokens = self._replay_slots(requests, states, live).tokens
+            for n, i in enumerate(live):
+                results[i] = (tokens[n].clone(), None)  # the graph's output is rewritten by the next call
+            return results
+        # Blocks of several lengths, padded to the longest: a slot reads the slots before it only.
+        hidden = states[live[0]].new_zeros(len(live), max(sizes), self.hidden_size)
+        for n, i in enumerate(live):
+            hidden[n, :sizes[n]] = states[i]
+        heads = torch.tensor([int(requests[i]["head"]) for i in live], device=self.device)
+        tokens, ids, scores = self._dflash2_slots(hidden, heads, scores=logits)
+        for n, i in enumerate(live):
+            rows = None
+            if logits:
+                rows = scores.new_full((sizes[n], self.dflash2.predecessor.shape[0]), float("-inf"))
+                rows.scatter_(1, ids[n, :sizes[n]], scores[n, :sizes[n]])
+            results[i] = (tokens[n, :sizes[n]], rows)
+        return results
+
+    def _finish_residual(self, layer, part, update, kernels, slots, hidden, weight):
+        """DFlash-2: the residual stream ``hidden`` plus a sublayer's output after its convolution, and the RMS
+        norm of the sum with ``weight`` (of the next sublayer's input, or of the output). One kernel natively,
+        with the arithmetic of the separate ones."""
+        two = self.dflash2
+        if two.native:
+            from .looped_dflash_ops import grouped_conv_add_rms_norm
+
+            return grouped_conv_add_rms_norm(update, kernels, two.convs[layer][part][0][1], slots, two.group,
+                                             hidden, weight, self.eps)
+        hidden = hidden + two.finish(layer, part, update, kernels, slots)
+        return hidden, self._rms(hidden, weight)
+
+    def _dflash2_slots(self, hidden, heads, scores=False):
+        """The selector over blocks' backbone states [B, S, H] and the tokens before them [B]: the drafted
+        tokens [B, S], the candidates [B, S, K] and, with ``scores``, their corrected logits."""
+        two = self.dflash2
+        count, slots = hidden.shape[:2]
+        flat = hidden.reshape(count * slots, -1)
+        values, ids, projected = (x.view(count, slots, -1) for x in two.candidates(self.readout(flat), flat))
+        tokens, corrected = two.walk(values, ids, projected, heads, scores)
+        return tokens, ids, corrected
+
     def _dspark_slots(self, loop, count, slots):
         """The slot loop of ``_dspark_outputs`` for ``count`` blocks of ``slots`` slots: tokens and
         confidences [count, slots]."""
         heads = self.dspark
-        ids, readout, w2 = self._draft_vocabulary or (None, self.readout, None)
+        ids, readout, w2 = None, self.readout, None
         hidden = loop.hidden.view(count, slots, -1)
         base = heads.draft_base(readout(loop.hidden)).view(count, slots, -1)
         previous = loop.head
-        state = loop.hidden.new_zeros(count, heads.w1.shape[1])
+        fused = (self.native and heads.kind == "vanilla" and base.dtype in (torch.bfloat16, torch.float32)
+                 and self.device.type == "cuda" and heads.w1.is_contiguous())
+        if fused:
+            from .looped_dflash_ops import corrected_argmax_embedding
+
+            embedding = heads.w1[previous]
+            projection = heads.w2 if w2 is None else w2
+        else:
+            state = loop.hidden.new_zeros(count, heads.w1.shape[1])
         tokens, before = [], []
         for slot in range(slots):
             before.append(previous)
-            bias, state = heads.bias(hidden[:, slot], previous, state, w2)
-            previous = (base[:, slot] + bias.to(base.dtype)).argmax(-1)
-            if ids is not None:
-                previous = ids[previous]
+            if fused:
+                bias = embedding @ projection.T
+                previous, embedding = corrected_argmax_embedding(base[:, slot], bias, heads.w1, ids)
+            else:
+                bias, state = heads.bias(hidden[:, slot], previous, state, w2)
+                previous = (base[:, slot] + bias.to(base.dtype)).argmax(-1)
+                if ids is not None:
+                    previous = ids[previous]
             tokens.append(previous)
         # The confidence head after the loop, for every slot in one product: it is no input of a later slot.
         confidence = heads.confidence_logits(hidden, torch.stack(before, 1))
         return torch.stack(tokens, 1), torch.sigmoid(confidence.float())
 
-    def configure_draft_vocabulary(self, ids, readout):
-        """Restrict a DSpark drafter's drafts to the sorted token IDs ``ids``.
-
-        ``readout`` maps backbone states [n, H] to the logits [n, len(ids)] of those tokens, before any
-        cap. The slot loop then reads only those rows of the head and of the Markov projection: a token
-        outside ``ids`` is never drafted (the target still produces it). ``context_logits`` keeps the
-        whole vocabulary. Off unless called.
-        """
-        if self.dspark is None:
-            raise ValueError("A drafting vocabulary needs DSpark heads")
-        ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
-        if (ids.ndim != 1 or ids.numel() == 0 or bool((ids[1:] <= ids[:-1]).any()) or int(ids[0]) < 0
-                or int(ids[-1]) >= self.dspark.w2.shape[0]):
-            raise ValueError("The drafting vocabulary is a sorted list of distinct token IDs of the head")
-        self._draft_vocabulary = (ids, readout, self.dspark.w2[ids].contiguous())
-        self._dspark_loops.clear()
-
-    def _dspark_loop(self, count, slots):
+    def _slot_loop(self, count, slots):
         """The graph of the slot loop for this many blocks of this length, captured on first use."""
         loop = self._dspark_loops.get((count, slots))
         if loop is None:
             started = time.perf_counter()
-            loop = self._dspark_loops[count, slots] = _DSparkLoop(
+            loop = _DSparkLoop(
                 torch.zeros(count * slots, self.hidden_size, dtype=self.dtype, device=self.device),
                 torch.zeros(count, dtype=torch.long, device=self.device))
+            if self.dspark is not None:
+                decide = lambda: self._dspark_slots(loop, count, slots)
+            else:
+                decide = lambda: (self._dflash2_slots(loop.hidden.view(count, slots, -1), loop.head)[0], None)
             for _ in range(2):  # also compiles the kernels of this shape
-                self._dspark_slots(loop, count, slots)
+                decide()
             torch.cuda.synchronize(self.device)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                loop.tokens, loop.confidence = self._dspark_slots(loop, count, slots)
+            with capture_graph(graph, self.device):
+                loop.tokens, loop.confidence = decide()
             loop.graph = graph
+            self._dspark_loops[count, slots] = loop
             self.stats["graph_captures"] += 1
             self.stats["capture_seconds"] += time.perf_counter() - started
         return loop
@@ -529,24 +714,32 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         self, requests: Sequence[Mapping[str, Any]]
     ) -> list[torch.Tensor | None]:
         """Draft-slot logits [k - 1, V] per request; one shared weight pass. With DSpark heads: the
-        corrected logits along the greedy draft, before any cap of the target's head."""
+        corrected logits along the greedy draft, before any cap of the target's head. With DFlash-2's
+        selector: its logits of each slot's candidates along the greedy draft, -inf for the other tokens."""
         if self.dspark is not None:
             return [rows for _, _, rows in self._dspark_outputs(requests, logits=True)]
+        if self.dflash2 is not None:
+            return [rows for _, rows in self._dflash2_outputs(requests, logits=True)]
         return self._context_logits(requests, owned=True)
 
     def _context_logits(self, requests, *, owned):
         return self._context_outputs(requests, owned=owned)[0]
 
     def _context_outputs(self, requests, *, owned, tokens=False):
-        """Per request draft-slot logits, or token IDs when ``tokens`` and a fast grid graph ran (flag)."""
+        """Per request draft-slot logits, or token IDs when ``tokens`` and a grid graph that decides tokens
+        ran (flag): a fast grid graph, or any grid graph of a DFlash-2 drafter."""
         if not requests:
             return [], False
         prefix_features = requests[0]["prefix_features"]
         prefix_len = int(requests[0]["prefix_len"])
+        feature_start = int(requests[0].get("prefix_feature_start", 0))
+        if not 0 <= feature_start <= min(self.cached_prefix, prefix_len):
+            raise ValueError("Missing unprojected verified prefix features")
         for r in requests:
             if (
                 r["prefix_features"].data_ptr() != prefix_features.data_ptr()
                 or int(r["prefix_len"]) != prefix_len
+                or int(r.get("prefix_feature_start", 0)) != feature_start
             ):
                 raise ValueError("Batched drafts require one shared verified prefix")
             # block_size counts the slots of a block; k the anchor and the drafted tokens.
@@ -559,8 +752,8 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         # A fast grid graph projects the new prefix rows itself; other calls project them here.
         fast = self._fast if self._grid_graphs else None
         if fast is None or not fast.prefix_rows:
-            self._extend_prefix(prefix_features, prefix_len)
-        elif not 1 <= prefix_len <= min(len(prefix_features), self.max_len):
+            self._extend_prefix(prefix_features, prefix_len, feature_start)
+        elif not 1 <= prefix_len <= min(feature_start + len(prefix_features), self.max_len):
             raise ValueError("Invalid verified prefix length")
 
         spans = [
@@ -581,21 +774,25 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         if shape is not None:
             if fast is not None:
                 logits, ids = self._run_fast(shape, active, spans, lengths, parents, block_lengths,
-                                             prefix_features, prefix_len, eager=self.grid_eager)
+                                             prefix_features, prefix_len, feature_start=feature_start,
+                                             eager=self.grid_eager, need_logits=not tokens)
                 # One owned copy for the call: IDs, or the logits over the whole vocabulary.
                 rows = ids.clone() if tokens else self._fast_logits(logits, owned)
-                step = self._grid_block - 1
-                drafts = [rows[i * step: i * step + k - 1] for i, k in enumerate(block_lengths)]
             else:
-                drafts = self._run_grid(shape, active, spans, lengths, parents, block_lengths, prefix_len,
-                                        eager=self.grid_eager)
+                rows, ids = self._run_grid(shape, active, spans, lengths, parents, block_lengths, prefix_len,
+                                           eager=self.grid_eager)
+                tokens = tokens and ids is not None
+                if tokens:
+                    rows = ids.clone()
+            step = self._grid_block - 1
+            drafts = [rows[i * step: i * step + k - 1] for i, k in enumerate(block_lengths)]
             if sum(lengths):
                 self.stats["context_weight_passes"] += 1
                 self.stats["context_projection_rows"] += sum(lengths)
             self.stats["leaf_drafts"] += len(active)
             self.stats["query_weight_passes"] += 1
             self.stats["query_rows"] += shape[0] * self._grid_block
-            if fast is not None:
+            if fast is not None or tokens:
                 for (index, _), rows in zip(active, drafts):
                     results[index] = rows
                 return results, tokens
@@ -603,7 +800,7 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
                 results[index] = logits.clone() if owned else logits
             return results, False
         if fast is not None and fast.prefix_rows:
-            self._extend_prefix(prefix_features, prefix_len)
+            self._extend_prefix(prefix_features, prefix_len, feature_start)
         if self._grid_graphs:
             self.stats["grid_outside_calls"] += 1
         if sum(lengths):
@@ -627,21 +824,22 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         local_lengths = [n + k for n, k in zip(lengths, block_lengths)]
         vectors = ([int(r["head"]) for _, r in active], bounds[:-1],
                    [row for start, k in zip(bounds, block_lengths)
-                    for row in range(start + self.first_slot, start + k)])
+                    for row in range(start + self.first_slot, start + k)],
+                   [slot for k in block_lengths for slot in range(k)] if self.dflash2 is not None else [])
         sizes = [len(v) for v in vectors]
         cu_vectors = (bounds, [0, *accumulate(local_lengths)], [0, prefix_len])
         metadata = torch.tensor(
             [x for v in (*vectors, *cu_vectors) for x in v], dtype=torch.long,
             pin_memory=self.device.type == "cuda",
         ).to(self.device, non_blocking=True)
-        heads, starts, keep = metadata[:sum(sizes)].split(sizes)
+        heads, starts, keep, slots = metadata[:sum(sizes)].split(sizes)
         cu_q, cu_k, prefix_cu = metadata[sum(sizes):].to(torch.int32).split(
             [len(v) for v in cu_vectors])
         # Prime the fixed Q bound before capture. No device -> host reads occur
         # in the query forward, and prefix length is a live device input.
         self._cu(sum(block_lengths))
         inputs = _ContextInputs(heads, starts, positions, span_features, span_positions, cu_q, cu_k,
-                                prefix_cu, keep, tuple(zip(lengths, block_lengths)), prefix_len)
+                                prefix_cu, keep, tuple(zip(lengths, block_lengths)), prefix_len, slots)
         logits = self._run_context_queries(inputs)
         if owned:
             logits = logits.clone()
@@ -690,8 +888,12 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         if inputs.span_features.shape[0]:
             span_keys, span_values = self._project_context_forward(
                 inputs.span_features, inputs.span_positions)
+        two, slots = self.dflash2, inputs.slots
         for i, layer in enumerate(self.layers):
-            normalized = self._rms(hidden, layer.input_norm)
+            if two is None or i == 0:  # DFlash-2 takes the norm with the residual sum before it
+                normalized = self._rms(hidden, layer.input_norm)
+            if two is not None:
+                normalized, kernels = two.prepare(i, 0, normalized, slots)
             q, key, value = F.linear(normalized, layer.qkv).split(
                 (self.q_size, self.kv_size, self.kv_size), dim=-1
             )
@@ -754,8 +956,14 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
                     prefix_out.float() * (prefix_lse - total).exp().T[..., None]
                     + local_out.float() * (local_lse - total).exp().T[..., None]
                 ).to(q.dtype)
-            hidden = hidden + F.linear(attention.reshape(-1, self.q_size), layer.o_proj)
-            gate_up = F.linear(self._rms(hidden, layer.post_norm), layer.gate_up)
+            update = F.linear(attention.reshape(-1, self.q_size), layer.o_proj)
+            if two is None:
+                hidden = hidden + update
+                normalized = self._rms(hidden, layer.post_norm)
+            else:
+                hidden, normalized = self._finish_residual(i, 0, update, kernels, slots, hidden, layer.post_norm)
+                normalized, kernels = two.prepare(i, 1, normalized, slots)
+            gate_up = F.linear(normalized, layer.gate_up)
             if self.native:
                 activated = torch.empty(
                     gate_up.shape[0],
@@ -767,7 +975,15 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
             else:
                 gate, up = gate_up.chunk(2, dim=-1)
                 activated = F.silu(gate) * up
-            hidden = hidden + F.linear(activated, layer.down)
+            update = F.linear(activated, layer.down)
+            if two is None:
+                hidden = hidden + update
+            else:
+                hidden, normalized = self._finish_residual(
+                    i, 1, update, kernels, slots, hidden,
+                    self.norm if i + 1 == self.num_layers else self.layers[i + 1].input_norm)
+        if two is not None:
+            return self.lm_head(normalized[inputs.keep])
         return self.lm_head(self._rms(hidden[inputs.keep], self.norm))
 
     def _context_graph_estimate(self, inputs):
@@ -794,7 +1010,7 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         allocated = torch.cuda.memory_allocated(self.device)
         reserved = torch.cuda.memory_reserved(self.device)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with capture_graph(graph, self.device, stream=stream):
             logits = self._context_query_forward(inputs)
         current.wait_stream(stream)
         charge = max(estimate, torch.cuda.memory_allocated(self.device) - allocated,
@@ -885,19 +1101,30 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         allocated = torch.cuda.memory_allocated(self.device)
         started = time.perf_counter()
         fast = self._fast
-        if fast is not None:
-            self._prepare_fast(leaves, spans, block)
-            report["fast"] = {"prefix_rows": fast.prefix_rows, "fused_kernels": fast.fused_kernels,
-                              "joint_attention": fast.joint_attention,
-                              "merge_projection": fast.merge_projection,
-                              "head": "callable" if fast.head is None else "weight",
-                              "vocabulary": None if fast.head is None else fast.head.shape[0]}
-        capture = self._capture_grid if fast is None else self._capture_fast
-        for count in leaves:
-            for rows in spans:
-                if (count, rows) not in self._grid_graphs:
-                    self._grid_graphs[(count, rows)] = capture(count, rows, block)
-        torch.cuda.synchronize(self.device)
+        try:
+            if fast is not None:
+                self._prepare_fast(leaves, spans, block)
+                report["fast"] = {"prefix_rows": fast.prefix_rows, "fused_kernels": fast.fused_kernels,
+                                  "joint_attention": fast.joint_attention,
+                                  "merge_projection": fast.merge_projection,
+                                  "head": "callable" if fast.head is None else "weight",
+                                  "vocabulary": None if fast.head is None else fast.head.shape[0]}
+                if fast.defer_logits:
+                    report["fast"]["defer_logits"] = True
+            capture = self._capture_grid if fast is None else self._capture_fast
+            for count in leaves:
+                for rows in spans:
+                    if (count, rows) not in self._grid_graphs:
+                        self._grid_graphs[(count, rows)] = capture(count, rows, block)
+            torch.cuda.synchronize(self.device)
+        except BaseException:
+            # Every grid shape uses the same pool. Retry all shapes in a fresh pool.
+            self._grid_graphs.clear()
+            self._grid_fixed.clear()
+            self._grid_leaves = self._grid_spans = ()
+            self._grid_block = 0
+            self._grid_pool = None
+            raise
         report.update(enabled=True, graphs=len(self._grid_graphs), seconds=time.perf_counter() - started,
                       retained_bytes=torch.cuda.memory_allocated(self.device) - allocated)
         return report
@@ -908,20 +1135,26 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
             starts = torch.arange(0, count * block, block, device=self.device, dtype=torch.long)
             cu_q = torch.arange(0, (count + 1) * block, block, device=self.device, dtype=torch.int32)
             keep = (starts[:, None] + torch.arange(1, block, device=self.device)[None, :]).flatten()
-            self._grid_fixed[key] = (starts, cu_q, keep)
+            slots = torch.arange(count * block, device=self.device) % block  # each row's place in its block
+            self._grid_fixed[key] = (starts, cu_q, keep, slots)
         return self._grid_fixed[key]
 
     def _grid_forward(self, inputs, count, rows, block):
-        """Drafter layers for a padded grid call; graph capture and eager share this code."""
+        """Drafter layers for a padded grid call; graph capture and eager share this code. Returns the logits
+        and None, or for DFlash-2 the slots' backbone states and the tokens of its selector."""
         from .looped_dflash_ops import gather_context_kv
 
-        starts, cu_q, keep = self._grid_constants(count, rows, block)
+        starts, cu_q, keep, slots = self._grid_constants(count, rows, block)
+        two = self.dflash2  # rows behind a short block's end follow it in its leaf: no real row reads them
         hidden = self.mask_embedding.expand(count * block, -1).clone()
         hidden.index_copy_(0, starts, self.embed(inputs.heads).to(self.dtype))
         if rows:
             span_keys, span_values = self._project_context_forward(inputs.span_features, inputs.span_positions)
         for i, layer in enumerate(self.layers):
-            normalized = self._rms(hidden, layer.input_norm)
+            if two is None or i == 0:
+                normalized = self._rms(hidden, layer.input_norm)
+            if two is not None:
+                normalized, kernels = two.prepare(i, 0, normalized, slots)
             q, key, value = F.linear(normalized, layer.qkv).split(
                 (self.q_size, self.kv_size, self.kv_size), dim=-1
             )
@@ -946,12 +1179,27 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
             )
             attention = torch.empty_like(q)
             self._ops.merge_attn_states(attention, prefix_out, prefix_lse, local_out, local_lse)
-            hidden = hidden + F.linear(attention.reshape(-1, self.q_size), layer.o_proj)
-            gate_up = F.linear(self._rms(hidden, layer.post_norm), layer.gate_up)
+            update = F.linear(attention.reshape(-1, self.q_size), layer.o_proj)
+            if two is None:
+                hidden = hidden + update
+                normalized = self._rms(hidden, layer.post_norm)
+            else:
+                hidden, normalized = self._finish_residual(i, 0, update, kernels, slots, hidden, layer.post_norm)
+                normalized, kernels = two.prepare(i, 1, normalized, slots)
+            gate_up = F.linear(normalized, layer.gate_up)
             activated = torch.empty(gate_up.shape[0], gate_up.shape[1] // 2, device=self.device, dtype=self.dtype)
             torch.ops._C.silu_and_mul(activated, gate_up)
-            hidden = hidden + F.linear(activated, layer.down)
-        return self.lm_head(self._rms(hidden[keep], self.norm))
+            update = F.linear(activated, layer.down)
+            if two is None:
+                hidden = hidden + update
+            else:
+                hidden, normalized = self._finish_residual(
+                    i, 1, update, kernels, slots, hidden,
+                    self.norm if i + 1 == self.num_layers else self.layers[i + 1].input_norm)
+        if two is not None:  # the selector inside the graph: every leaf's block - 1 slots, in order
+            states = normalized[keep]
+            return states, self._dflash2_slots(states.view(count, block - 1, -1), inputs.heads)[0].view(-1)
+        return self.lm_head(self._rms(hidden[keep], self.norm)), None
 
     def _grid_buffers(self, count, rows, block):
         dev = self.device
@@ -979,11 +1227,11 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
                 self._grid_forward(inputs, count, rows, block)
         current.wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._grid_pool, stream=stream):
-            logits = self._grid_forward(inputs, count, rows, block)
+        with capture_graph(graph, self.device, pool=self._grid_pool, stream=stream):
+            logits, ids = self._grid_forward(inputs, count, rows, block)
         current.wait_stream(stream)
         self.stats["graph_captures"] += 1
-        return _GridGraph(inputs, graph, logits)
+        return _GridGraph(inputs, graph, logits, ids)
 
     def _grid_shape(self, lengths, block_lengths):
         if (not self._grid_graphs or len(lengths) > self._grid_leaves[-1] or max(lengths) > self._grid_spans[-1]
@@ -994,7 +1242,8 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         return count, rows
 
     def _run_grid(self, shape, active, spans, lengths, parents, block_lengths, prefix_len, *, eager=False):
-        """Pad one call to ``shape`` and replay its graph (or run the same code eagerly); per-leaf logits."""
+        """Pad one call to ``shape`` and replay its graph (or run the same code eagerly): the logits of all
+        L*(K-1) slots and None, or for DFlash-2 their backbone states and token IDs."""
         count, rows = shape
         block = self._grid_block
         n = len(lengths)
@@ -1030,13 +1279,13 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
                     0, rows_t, torch.cat([s for s in spans if s.shape[0]]).to(self.dtype))
         if graph is not None:
             graph.graph.replay()
-            logits = graph.logits
+            logits, ids = graph.logits, graph.ids
             self.stats["graph_replays"] += 1
             self.stats["grid_graph_replays"] += 1
         else:
-            logits = self._grid_forward(inputs, count, rows, block)
+            logits, ids = self._grid_forward(inputs, count, rows, block)
         self.stats["grid_padded_rows"] += count * (rows + block) - sum(lengths) - sum(block_lengths)
-        return [logits[i * (block - 1): i * (block - 1) + k - 1] for i, k in enumerate(block_lengths)]
+        return logits, ids
 
     # Fast grid (configure_fast_grid): the same padded shapes with fewer kernels and host operations.
 
@@ -1056,14 +1305,7 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
 
     def _prepare_fast(self, leaves, spans, block):
         """Scratch cache row for padded writes and the host staging buffer of the integer inputs."""
-        if self.k_cache.shape[1] == self.max_len:
-            pad = torch.zeros_like(self.k_cache[:, :1])
-            self.k_cache = torch.cat((self.k_cache, pad), dim=1)
-            self.v_cache = torch.cat((self.v_cache, pad), dim=1)
-            # Graphs captured before this point read the previous cache tensors.
-            self._context_graphs.clear()
-            self._context_graph_bytes = 0
-        elif self.k_cache.shape[1] != self.max_len + 1:
+        if self.k_cache.shape[1] != self.max_len + 1:
             raise ValueError("The fast grid needs the single-request prefix cache")
         size = max(self._fast_fields(count, rows, block)[2] for count in leaves for rows in spans)
         if self._fast_host is None or self._fast_host.shape[0] < size:
@@ -1106,7 +1348,8 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         fused, joint, slots = fast.fused_kernels, g.joint, fast.prefix_rows
         heads, kv_heads, dim = self.num_heads, self.num_kv_heads, self.head_dim
         field = {name: meta[part] for name, part in g.fields.items()}
-        starts, cu_q, keep = self._grid_constants(count, rows, block)
+        starts, cu_q, keep, places = self._grid_constants(count, rows, block)
+        two = self.dflash2
         positions = field["positions"]
         hidden = g.hidden  # only read below: the mask rows stay as they are
         hidden.index_copy_(0, starts, self.embed(field["heads"]).to(self.dtype))
@@ -1157,6 +1400,8 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
             cu_k = None if fused else field["cu_k"].to(torch.int32)
         normalized = self._rms(hidden, self.layers[0].input_norm)
         for i, layer in enumerate(self.layers):
+            if two is not None:
+                normalized, kernels = two.prepare(i, 0, normalized, places)
             qkv = F.linear(normalized, layer.qkv)
             if fused:
                 q = torch.empty(qkv.shape[0], heads, dim, device=self.device, dtype=self.dtype)
@@ -1206,7 +1451,10 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
                 attention = torch.empty_like(q)
                 self._ops.merge_attn_states(attention, prefix_out, prefix_lse, local_out, local_lse)
             update = F.linear(attention.reshape(-1, self.q_size), layer.o_proj)
-            if fused:
+            if two is not None:
+                hidden, normalized = self._finish_residual(i, 0, update, kernels, places, hidden, layer.post_norm)
+                normalized, kernels = two.prepare(i, 1, normalized, places)
+            elif fused:
                 hidden, normalized = add_rms_norm(hidden, update, layer.post_norm, self.eps)
             else:
                 hidden = hidden + update
@@ -1216,20 +1464,27 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
             torch.ops._C.silu_and_mul(activated, gate_up)
             update = F.linear(activated, layer.down)
             last = i + 1 == self.num_layers
-            if fused:  # with the next layer's input norm, or the output norm of every row
+            if two is not None:
+                hidden, normalized = self._finish_residual(
+                    i, 1, update, kernels, places, hidden, self.norm if last else self.layers[i + 1].input_norm)
+            elif fused:  # with the next layer's input norm, or the output norm of every row
                 hidden, normalized = add_rms_norm(
                     hidden, update, self.norm if last else self.layers[i + 1].input_norm, self.eps)
             else:
                 hidden = hidden + update
                 if not last:
                     normalized = self._rms(hidden, self.layers[i + 1].input_norm)
-        if fused:
+        if fused or two is not None:
             hidden = normalized[1:block] if count == 1 else normalized[keep]
         else:
             hidden = self._rms(hidden[1:block] if count == 1 else hidden[keep], self.norm)
-        if fast.head is None:
+        if two is not None:  # the slots' states, and the selector inside the graph
+            logits = hidden
+            ids = self._dflash2_slots(hidden.view(count, block - 1, -1), field["heads"])[0].view(-1)
+        elif fast.head is None:
             logits = self.lm_head(hidden)
-            ids = scaled_argmax(logits)
+            ids = (scaled_argmax(logits) if logits.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                   else logits.argmax(-1))
         else:
             logits = F.linear(hidden, fast.head)  # unscaled; the argmax applies the scale
             ids = scaled_argmax(logits, fast.head_scale)
@@ -1237,7 +1492,7 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
             ids = fast.vocab_ids.index_select(0, ids)
         return logits, ids
 
-    def _capture_fast(self, count, rows, block):
+    def _capture_fast(self, count, rows, block, *, need_logits=False):
         g = self._fast_buffers(count, rows, block)
         self._grid_constants(count, rows, block)
         self._cu(count * block)  # fixed Q bound, created outside the capture
@@ -1246,14 +1501,18 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         stream = self._context_stream
         current = torch.cuda.current_stream(self.device)
         stream.wait_stream(current)
-        with torch.cuda.stream(stream):
-            for _ in range(2):
-                self._fast_forward(g, block)
-        current.wait_stream(stream)
-        g.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g.graph, pool=self._grid_pool, stream=stream):
-            g.logits, g.ids = self._fast_forward(g, block)
-        current.wait_stream(stream)
+        try:
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._fast_forward(g, block)
+            current.wait_stream(stream)
+            g.graph = torch.cuda.CUDAGraph()
+            with capture_graph(g.graph, self.device, pool=self._grid_pool, stream=stream):
+                g.logits, g.ids = self._fast_forward(g, block)
+            if self._fast.defer_logits and not need_logits:
+                g.logits = None  # the shared pool may reuse the vocabulary projection across shapes
+        finally:
+            current.wait_stream(stream)  # also finish writes to the scratch row after a failed warmup
         self.stats["graph_captures"] += 1
         return g
 
@@ -1271,17 +1530,21 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         return full.index_copy_(1, fast.vocab_ids, logits)
 
     def _run_fast(self, shape, active, spans, lengths, parents, block_lengths, prefix_features, prefix_len, *,
-                  eager=False):
+                  feature_start=0, eager=False, need_logits=True):
         """Pad one call to ``shape`` and replay its fast graph: (logits, token IDs) of all L*(K-1) slots."""
         count, rows = shape
         block, slots, scratch, steps = self._grid_block, self._fast.prefix_rows, self.max_len, self._fast_steps
         g = self._grid_graphs[shape]
+        if need_logits and not eager and g.logits is None:
+            # Keep the ID graph usable if capture fails. No live request metadata has been staged yet.
+            g = self._capture_fast(count, rows, block, need_logits=True)
+            self._grid_graphs[shape] = g
         n, at = len(lengths), {name: part.start for name, part in g.fields.items()}
         self.truncate(prefix_len)
         start = self.cached_prefix
         new = prefix_len - start
         if new > slots:  # a prompt, or more commits than slots: the eager projection
-            self._extend_prefix(prefix_features, prefix_len)
+            self._extend_prefix(prefix_features, prefix_len, feature_start)
             start, new = prefix_len, 0
             self.stats["grid_prefix_eager_calls"] += 1
         host = self._fast_host
@@ -1324,7 +1587,7 @@ class ContextDFlashAdapter(LoopedDFlashAdapter):
         g.meta.copy_(self._fast_upload[: g.meta.shape[0]])  # blocking, so the buffer is free for the next call
         # Padded feature rows keep earlier (finite) values: they are projected and never read.
         if new:
-            g.features[:new].copy_(prefix_features[start:prefix_len])
+            g.features[:new].copy_(prefix_features[start - feature_start:prefix_len - feature_start])
         for i, span in enumerate(spans):
             if lengths[i]:
                 g.features[slots + i * rows: slots + i * rows + lengths[i]].copy_(span)

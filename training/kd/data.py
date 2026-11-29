@@ -1,11 +1,34 @@
 """KD documents and deterministic document-isolated packing into fixed-length (32K) rows.
 
 The trainer reads fixed, already available responses; it never generates teacher or student text.
-Two on-disk formats are accepted (training/README.md):
+Two on-disk formats are accepted.
 
-  ArrayDocumentStore  tokenized/<split>/{tokens,offsets,loss_mask}.npy + meta.json (D_OT3 for Ouro)
-  DocumentStore       <split>.jsonl + <split>.index.json + <split>.packs.json + manifest.json
-                      (written by training.kd.prepare_nanbeige)
+ArrayDocumentStore: token arrays (D_OT3 for Ouro)
+
+  DATA_DIR/
+    ready.json                       data_ready, data_hashes for train/dev
+    manifest.json                    optional record_index with document domains
+    tokenized/{train,dev}/
+      tokens.npy                     concatenated prompt + response token IDs
+      offsets.npy                    document boundaries, from 0 to len(tokens)
+      loss_mask.npy                  contiguous response suffix through EOS per document
+      meta.json
+
+  meta.json contains ordered_record_ids, tokens, target_tokens, template_kwargs, model_revision matching
+  the registry, and files mapping array filenames to SHA256 hashes. It also contains data_hash_payload,
+  its digest as data_hash (matching ready.json), and tokenizer asset hashes under
+  tokenizer_fingerprint_payload.asset_sha256.
+
+DocumentStore: JSONL documents (written by training.kd.prepare_nanbeige)
+
+  DATA_DIR/
+    {train,dev}.jsonl                id, input_ids, prompt_length, domain
+    {train,dev}.index.json           byte offsets, input_tokens, targets
+    {train,dev}.packs.json           document indices, input_tokens, targets per pack
+    manifest.json                    model_tokenizer, sequence_length, seed, file hashes
+
+  The response starts at prompt_length and ends at EOS. Packing preserves whole documents and isolates
+  attention between them.
 """
 from __future__ import annotations
 

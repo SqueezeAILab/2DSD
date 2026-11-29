@@ -9,15 +9,16 @@ set -euo pipefail
 # vllm/vllm-openai:inkling-2-mini as pulled on 2026-11-20: vllm 0.1.dev25855+g7cb5dae22.cu130,
 # torch 2.14.0, Python 3.14.10, Model Runner V2 only.
 readonly IMAGE="vllm/vllm-openai@sha256:c2dc759f5984f69c1e2418c6af7c26eb756f5ed2a8934c768ae1253645d1449e"
-readonly DEFAULT_REPO="thinkingmachines/Inkling-2-Mini"
-readonly DEFAULT_REVISION="1fb4134b9a74f9681054f4ef82e4bf1f458a2337"
-readonly VARLOOP_REPO="thinkingmachines/TML-d24-varloop-research"
+readonly DEFAULT_REPO="thinkingmachines/TML-d24-varloop-research"
+readonly DEFAULT_REVISION="657b53ba5da7baefe9ff15dca5cd25f5bd3dbaa2"
+readonly MINI_REPO="thinkingmachines/Inkling-2-Mini"
 
 usage() {
   cat <<EOF
 usage: serve_rollout.sh [--dry-run] [--repo ORG/NAME] [--revision SHA] [--name NAME] [--hf-home DIR]
                         [--max-model-len N] [--wait SECONDS] [--hopper-patches DIR]
                         GPU PORT [vllm serve options]
+       serve_rollout.sh --make-hopper-patches DIR
 
 Starts the OpenAI-compatible server of the official Inkling 2 vLLM image, pinned by digest, on
 one GPU as the detached container inkling2-rollout-gpuGPU, listening on 127.0.0.1:PORT, and waits
@@ -33,15 +34,20 @@ the image's attention kernels use Hopper hardware features and fail on older car
   --repo            Hugging Face repository of the checkpoint (default ${DEFAULT_REPO}).
   --revision        its snapshot (default ${DEFAULT_REVISION}).
   --name            model name the server answers to, which the clients ask for: by default the registry name
-                    of the repository (inkling-2-mini, or inkling-2-mini-varloop for ${VARLOOP_REPO});
+                    of the repository (inkling-2-mini-varloop, or inkling-2-mini for ${MINI_REPO});
                     required for any other repository. One checkpoint, one name: traces are saved under it.
   --hf-home         Hugging Face home that holds hub/models--ORG--NAME (default \$HF_HOME, else
                     ~/.cache/huggingface). The model's cache directory is mounted read-only.
   --max-model-len   prompt + output tokens of one request (default 16384, the trace budget).
   --wait            seconds to wait for the server (default 900).
   --hopper-patches DIR
-                    needed on an H100: mount the three patched files of
-                    serve_official.sh --make-hopper-patches DIR over the image's (its --help says why).
+                    needed on an H100: the image's native kernels are built for SM10x, and three that the
+                    Hopper path calls have no sm_90 code. DIR holds the image's conv_mix.py,
+                    moe_align_block_size.py and _custom_ops.py with scripts/inkling2/hopper_patches applied
+                    (they send Hopper through the image's own Triton kernels and a static-shape PyTorch
+                    alignment); the three files are mounted read-only over the image's.
+  --make-hopper-patches DIR
+                    write those three files to DIR (copied out of the pinned image, then patched) and exit.
 
 The container uses the host network but binds 127.0.0.1 only, is offline (Hugging Face and usage
 statistics), and runs as the calling user with every capability dropped.
@@ -70,10 +76,11 @@ hf_home="${HF_HOME:-${HOME}/.cache/huggingface}"
 max_model_len=16384
 wait_seconds=900
 hopper=""
+make_hopper=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) dry_run=1; shift ;;
-    --repo|--revision|--name|--hf-home|--max-model-len|--wait|--hopper-patches)
+    --repo|--revision|--name|--hf-home|--max-model-len|--wait|--hopper-patches|--make-hopper-patches)
       [[ $# -ge 2 && -n "$2" ]] || fail "$1 needs a value"
       case "$1" in
         --repo) repo="$2" ;;
@@ -83,6 +90,7 @@ while [[ $# -gt 0 ]]; do
         --max-model-len) max_model_len="$2" ;;
         --wait) wait_seconds="$2" ;;
         --hopper-patches) hopper="$2" ;;
+        --make-hopper-patches) make_hopper="$2" ;;
       esac
       shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -91,6 +99,24 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# The files --make-hopper-patches writes, and where the image keeps them.
+readonly SITE="/usr/local/lib/python3.14/dist-packages"
+readonly PATCHED=(vllm/models/inkling2/nvidia/ops/conv_mix.py
+  vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+  vllm/_custom_ops.py)
+if [[ -n "${make_hopper}" ]]; then
+  mkdir -p "${make_hopper}"
+  container="$(docker create --pull never "${IMAGE}")"
+  trap 'docker rm "${container}" > /dev/null' EXIT
+  for file in "${PATCHED[@]}"; do
+    name="$(basename "${file}")"
+    docker cp "${container}:${SITE}/${file}" "${make_hopper}/${name}"
+    patch --quiet "${make_hopper}/${name}" < "${script_dir}/hopper_patches/${name%.py}.patch"
+  done
+  echo "Hopper-patched files of ${IMAGE} are in ${make_hopper}"
+  exit 0
+fi
 if [[ $# -lt 2 ]]; then
   usage >&2
   fail "GPU and PORT are required"
@@ -107,23 +133,18 @@ shift 2
 [[ "${revision}" =~ ^[A-Za-z0-9._-]+$ ]] || fail "--revision must be a snapshot name, got '${revision}'"
 if [[ -z "${served}" ]]; then
   case "${repo}" in
-    "${DEFAULT_REPO}") served="inkling-2-mini" ;;
-    "${VARLOOP_REPO}") served="inkling-2-mini-varloop" ;;
+    "${DEFAULT_REPO}") served="inkling-2-mini-varloop" ;;
+    "${MINI_REPO}") served="inkling-2-mini" ;;
     *) fail "--name is required for ${repo}: the model name its clients ask for" ;;
   esac
 fi
 [[ "${served}" =~ ^[A-Za-z0-9._-]+$ ]] || fail "--name must be a model name, got '${served}'"
 
-# The files serve_official.sh --make-hopper-patches writes, and where the image keeps them.
-readonly SITE="/usr/local/lib/python3.14/dist-packages"
-readonly PATCHED=(vllm/models/inkling2/nvidia/ops/conv_mix.py
-  vllm/model_executor/layers/fused_moe/moe_align_block_size.py
-  vllm/_custom_ops.py)
 if [[ -n "${hopper}" ]]; then
   hopper="$(realpath -m -- "${hopper}")"
   for file in "${PATCHED[@]}"; do
     [[ -f "${hopper}/$(basename "${file}")" ]] \
-      || fail "${hopper}/$(basename "${file}") is missing (serve_official.sh --make-hopper-patches DIR)"
+      || fail "${hopper}/$(basename "${file}") is missing (serve_rollout.sh --make-hopper-patches DIR)"
   done
 fi
 

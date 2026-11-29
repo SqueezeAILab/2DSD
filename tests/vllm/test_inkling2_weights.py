@@ -464,6 +464,51 @@ def test_tiny_dense_experts_equal_the_float64_definition(tiny):
     assert stored[f"{LLM}layers.4.mlp.experts.w13_weight_scale"][0, 0, 0] == 0
 
 
+def test_humming_conversion_keeps_only_its_own_weights(tiny, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from vllm.model_executor.models import inkling2_humming
+    from vllm.model_executor.models.inkling2_fast import FastInkling2
+
+    checkpoint = weights.load_inkling2_checkpoint(tiny[0], experts="packed")
+    model = FastInkling2(checkpoint)
+    before = checkpoint.experts(1)
+    entered, finish = Event(), Event()
+    conversions = []
+
+    def convert(packed, shapes):
+        layer = packed.layer_id
+        conversions.append(layer)
+        if layer == 1:
+            assert packed is before
+        if layer == 4:
+            entered.set()
+            assert finish.wait(timeout=10)
+        if layer == 5 and conversions.count(5) == 1:
+            raise RuntimeError("conversion failed")
+        return object()
+
+    monkeypatch.setattr(inkling2_humming, "HummingExperts", convert)
+    for layer in (0, 1):
+        assert model.humming_experts(layer) is model.humming_experts(layer)
+    assert checkpoint.loaded_expert_layers == (1,)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(model.humming_experts, 4)
+        try:
+            assert entered.wait(timeout=10)
+            during = checkpoint.experts(4)
+        finally:
+            finish.set()
+        assert pending.result() is model.humming_experts(4)
+    with pytest.raises(RuntimeError, match="conversion failed"):
+        model.humming_experts(5)
+    assert model.humming_experts(5) is model.humming_experts(5)
+    assert checkpoint.loaded_expert_layers == (1, 4)
+    assert checkpoint.experts(1) is before and checkpoint.experts(4) is during
+    assert conversions == [0, 1, 4, 5, 5]
+
+
 def test_tiny_packed_experts_are_untouched_and_dequantize_per_expert(tiny):
     """Packed mode returns the stored bytes and dtypes under the checkpoint names, and
     dequantizing a few experts from them gives the rows of the dense load."""

@@ -544,6 +544,56 @@ def gemv_any(x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = tor
 
 
 @triton.jit
+def _project_qkv_kernel(X, WQ, WK, WV, YQ, YK, YV, M, K, STREAM_STRIDE, ROW_STRIDE,
+                        NQ: tl.constexpr, NK: tl.constexpr, NV: tl.constexpr, BN: tl.constexpr,
+                        BK: tl.constexpr, MP: tl.constexpr):
+    # Each output tile belongs to exactly one stream. Different projection widths need no padding.
+    tile = tl.program_id(0)
+    q_tiles: tl.constexpr = triton.cdiv(NQ, BN)
+    k_tiles: tl.constexpr = triton.cdiv(NK, BN)
+    if tile < q_tiles:
+        weight, out, width, col_tile, stream = WQ, YQ, NQ, tile, 0
+    elif tile < q_tiles + k_tiles:
+        weight, out, width, col_tile, stream = WK, YK, NK, tile - q_tiles, 1
+    else:
+        weight, out, width, col_tile, stream = WV, YV, NV, tile - q_tiles - k_tiles, 2
+    cols = col_tile * BN + tl.arange(0, BN)
+    rows = tl.program_id(1).to(tl.int64) * MP + tl.arange(0, MP)
+    acc = tl.zeros((MP, BN), tl.float32)
+    for k0 in range(0, K, BK):
+        ks = k0 + tl.arange(0, BK)
+        w = tl.load(weight + cols[None, :].to(tl.int64) * K + ks[:, None],
+                    (cols[None, :] < width) & (ks[:, None] < K), other=0)
+        x = tl.load(X + stream * STREAM_STRIDE + rows[:, None] * ROW_STRIDE + ks[None, :],
+                    (rows[:, None] < M) & (ks[None, :] < K), other=0)
+        acc += tl.dot(x, w)
+    tl.store(out + rows[:, None] * width + cols[None, :], acc.to(tl.bfloat16),
+             (rows[:, None] < M) & (cols[None, :] < width))
+
+
+def project_qkv(x: torch.Tensor, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor):
+    """Compute three differently sized BF16 projections with the ordered products of `gemv_any`.
+
+    Each weight reads its own stream of x [3, rows, hidden]. The three output matrices
+    have their natural widths, so computing them together adds neither copies nor padded columns.
+    """
+    streams, rows, hidden = x.shape
+    weights = (query, key, value)
+    assert streams == 3 and x.dtype == torch.bfloat16 and x.stride(-1) == 1
+    assert all(w.ndim == 2 and w.shape[1] == hidden and w.is_contiguous()
+               and w.dtype == x.dtype and w.device == x.device for w in weights)
+    widths = tuple(w.shape[0] for w in weights)
+    outputs = tuple(x.new_empty((rows, width)) for width in widths)
+    if rows:
+        lanes = _row_lanes(rows)
+        grid = (sum(triton.cdiv(n, 32) for n in widths), triton.cdiv(rows, lanes))
+        _project_qkv_kernel[grid](x, *weights, *outputs, rows, hidden, x.stride(0), x.stride(1),
+                                  *widths, BN=32, BK=max(16, min(256, triton.next_power_of_2(hidden))),
+                                  MP=lanes, num_warps=4)
+    return outputs
+
+
+@triton.jit
 def _clip_heads_kernel(
     X,
     Scale,
@@ -611,6 +661,80 @@ def clip_heads(
 
 
 CONV_BLOCK, CONV_WARPS = 512, 4  # channels per program of the short conv and its warps (elementwise: no effect on bits)
+
+
+@triton.jit
+def _sequence_conv_kernel(X, W, Hist, Taps, Out, Next, T, C: tl.constexpr, WIDTH: tl.constexpr,
+                          XS0, XS1, WS0, WS1, HS0, HS1, DS0, DS1, DS2,
+                          SCALE, HEAD_DIM: tl.constexpr, DYNAMIC: tl.constexpr,
+                          HAS_HISTORY: tl.constexpr, SAVE_HISTORY: tl.constexpr,
+                          BT: tl.constexpr, BC: tl.constexpr):
+    time = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
+    col = tl.program_id(1) * BC + tl.arange(0, BC)
+    live = (time[:, None] < T) & (col[None, :] < C)
+    own = tl.load(X + time[:, None] * XS0 + col[None, :] * XS1, live, other=0)
+    acc = tl.zeros((BT, BC), tl.float32)
+    for tap in tl.static_range(WIDTH):
+        lag = tap if DYNAMIC else WIDTH - 1 - tap
+        src = time - lag
+        x = tl.load(X + src[:, None] * XS0 + col[None, :] * XS1,
+                    live & (src[:, None] >= 0), other=0)
+        if HAS_HISTORY:
+            saved = tl.load(Hist + (src[:, None] + WIDTH - 1) * HS0 + col[None, :] * HS1,
+                            live & (src[:, None] < 0), other=0)
+            x = tl.where(src[:, None] >= 0, x, saved)
+        if DYNAMIC:
+            fixed = tl.load(W + tap * WS0 + col * WS1, col < C, other=0)
+            delta = tl.load(Taps + time[:, None] * DS0 + (col[None, :] // HEAD_DIM) * DS1 + tap * DS2,
+                            live, other=0)
+            coeff = fixed[None, :] + delta
+        else:
+            fixed = tl.load(W + col * WS0 + tap * WS1, col < C, other=0)
+            coeff = fixed[None, :]
+        acc += x * coeff
+    # Match the served storage boundary: BF16 values are held in FP32.
+    y = ((acc + own) * SCALE).to(tl.bfloat16).to(tl.float32)
+    tl.store(Out + time[:, None] * C + col[None, :], y, live)
+    if SAVE_HISTORY and WIDTH > 1:
+        if tl.program_id(0) < triton.cdiv(WIDTH - 1, BT):
+            keep = (time[:, None] < WIDTH - 1) & (col[None, :] < C)
+            src = T + time - (WIDTH - 1)
+            tail = tl.load(X + src[:, None] * XS0 + col[None, :] * XS1,
+                           keep & (src[:, None] >= 0), other=0)
+            if HAS_HISTORY:
+                prev = tl.load(Hist + (T + time[:, None]) * HS0 + col[None, :] * HS1,
+                               keep & (src[:, None] < 0), other=0)
+                tail = tl.where(src[:, None] >= 0, tail, prev)
+            tl.store(Next + time[:, None] * C + col[None, :], tail, keep)
+
+
+def sequence_conv(x, weight, history=None, dynamic=None, *, save_history=True):
+    """Served causal short convolution over consecutive positions, including the BF16 rounding.
+
+    When requested, save just the last width - 1 *inputs*, including earlier cached inputs if
+    the chunk was shorter. The returned history owns its storage independently of the prompt.
+    """
+    tokens, channels = x.shape
+    width = weight.shape[1] if dynamic is None else weight.shape[0]
+    assert x.dtype == weight.dtype == torch.float32 and width > 0 and channels > 0
+    assert weight.shape == ((channels, width) if dynamic is None else (width, channels))
+    assert history is None or (history.shape == (width - 1, channels) and history.dtype == x.dtype)
+    if dynamic is not None:
+        assert dynamic.shape[0] == tokens and dynamic.shape[2] == width and channels % dynamic.shape[1] == 0
+    output = x.new_empty((tokens, channels))
+    tail = x.new_empty((width - 1, channels)) if save_history else None
+    extent = max(tokens, width - 1 if save_history else 0)
+    if extent:
+        scale = ((width if dynamic is None else 2 * width) + 1) ** -0.5
+        _sequence_conv_kernel[(triton.cdiv(extent, 4), triton.cdiv(channels, 256))](
+            x, weight, history, dynamic, output, tail, tokens, channels, width, *x.stride(), *weight.stride(),
+            *(history.stride() if history is not None else (0, 0)),
+            *(dynamic.stride() if dynamic is not None else (0, 0, 0)), scale,
+            HEAD_DIM=channels // dynamic.shape[1] if dynamic is not None else channels,
+            DYNAMIC=dynamic is not None, HAS_HISTORY=history is not None, SAVE_HISTORY=save_history,
+            BT=4, BC=256, enable_fp_fusion=False,
+        )
+    return output, tail
 
 
 @triton.jit

@@ -53,6 +53,8 @@ def run_dory_finalized(
     compact_shared_prefix=True,
     compile_blocks=False,
     drafter_fast_grid=True,
+    resources=None,
+    keep_per_call=True,
 ):
     """Worker-side 2DSD generation for Dory targets (batch size one; R from the config).
 
@@ -74,6 +76,7 @@ def run_dory_finalized(
     at BF16 rounding).
     """
     from vllm.model_executor.models.dory_2d import DoryGraphRunner, DoryWeights
+    from vllm.v1.spec_decode.looped_worker_resources import WorkerResources
     from vllm.v1.spec_decode.looped_dflash_context import (
         ContextDFlashAdapter,
         drafting_grid,
@@ -113,8 +116,10 @@ def run_dory_finalized(
         if input_format != "loop-context" or metadata.get("target_loops") != loops:
             raise ValueError("Dory drafts with its loop-context drafter at the same R")
     depths = {d1, loops} if stage == "stage1" else {d1, d2, loops}
-    runner = DoryGraphRunner(
-        DoryWeights.from_vllm(model),
+    resources = resources if resources is not None else WorkerResources()
+    runner = resources.get(
+        "runner", DoryGraphRunner,
+        resources.get("weights", DoryWeights.from_vllm, model),
         loops,
         depths,
         window=window,
@@ -128,7 +133,8 @@ def run_dory_finalized(
     executor = None
     try:
         if k > 1:
-            adapter = ContextDFlashAdapter.from_export(
+            adapter = resources.get(
+                "drafter", ContextDFlashAdapter.from_export,
                 drafter_export,
                 embed=runner.embed,
                 lm_head=runner.logits,
@@ -137,13 +143,14 @@ def run_dory_finalized(
                 dtype=runner.dtype,
                 use_cuda_graph=use_cuda_graph and context_cuda_graph is not False,
                 batched_graph_min_calls=context_graph_min_calls,
-                # DSpark heads decide the tokens from the slots' states after the
-                # backbone pass, so its fast graphs end before the head.
+                # DSpark heads and DFlash-2's selector decide the tokens from the
+                # slots' states after the backbone pass, so their fast graphs end
+                # before the head.
                 fast_grid=(
                     (
                         True
-                        if metadata.get("dspark")
-                        else dict(head_weight=runner.w.head, head_scale=runner.w.head_scale)
+                        if metadata.get("dspark") or metadata.get("dflash2")
+                        else dict(head_weight=runner.w.head, head_scale=runner.w.head_scale, defer_logits=True)
                     )
                     if drafter_fast_grid
                     else None
@@ -162,6 +169,7 @@ def run_dory_finalized(
             stage2_gate=stage2_gate,
             top_p=top_p,
             proposal_top_p=proposal_top_p,
+            keep_per_call=keep_per_call,
         )
 
         def generate(request):
@@ -174,14 +182,14 @@ def run_dory_finalized(
 
         with torch.inference_mode():
             if not prewarm_tree_graphs:
-                prewarm = runner.prewarm_graphs(0)
+                prewarm = resources.prewarm("target_graphs", runner.prewarm_graphs, 0)
             elif k == 1:
-                prewarm = runner.prewarm_graphs(LOOPSPEC_ROWS, LOOPSPEC_PATH)
+                prewarm = resources.prewarm("target_graphs", runner.prewarm_graphs, LOOPSPEC_ROWS, LOOPSPEC_PATH)
             else:
-                prewarm = runner.prewarm_graphs(initial_capacity)
-        prewarm["scope"] = "once_per_rpc_before_measured_requests"
+                prewarm = resources.prewarm("target_graphs", runner.prewarm_graphs, initial_capacity)
         drafter_prewarm = (
-            adapter.prewarm_grid(k, *drafting_grid(runner.R, k))
+            resources.prewarm("draft_graphs", adapter.prewarm_grid, k,
+                              *drafting_grid(runner.R, k, full_depth_only=d1 == runner.R))
             # The padded grid reads the masks after the anchor; a DSpark drafter
             # whose anchor slot predicts drafts on the layout path.
             if context_graph_grid and adapter is not None and adapter.first_slot == 1

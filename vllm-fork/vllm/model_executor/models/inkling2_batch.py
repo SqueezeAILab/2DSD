@@ -401,16 +401,13 @@ class Inkling2BatchRunner(Inkling2TreeRunner):
         core, cache = self.core, Inkling2Cache()
         visits = [layer if layer < core.start else layer + (self.R - 1) * len(core)
                   for layer in self.feature_layers]
-        out = self.model.forward(token_ids, num_passes=self.R,
+        hidden, features = self.model.prefill(token_ids, num_passes=self.R,
                                  depths=tuple(self.depth_list), taps=visits,
-                                 cache=cache, pass_end=False)
+                                 cache=cache)
         for (layer, index), plane in cache.planes.items():
             self.store[layer].load(index, plane)
         self.length = cache.length
-        hidden = out.readouts[self.R].hidden
-        features = torch.cat([*(out.features[visit] for visit in visits),
-                              *([hidden] if self.final_feature else [])], -1)
-        return SimpleNamespace(hidden=hidden, features=features)
+        return self._prefill_result(hidden, features, visits)
 
     # Tree.
 
@@ -419,14 +416,28 @@ class Inkling2BatchRunner(Inkling2TreeRunner):
         if self.max_nodes > self.slots:
             self._grow(self.max_nodes)
 
+    _store_slot_positions = True
+
     def register_many(self, nodes):
-        super().register_many(nodes)
-        if len(self.free) < len(nodes):
-            self._grow(self.slots + max(len(nodes), self.slots))
-        for node_id, _, _ in nodes:
-            node = self.nodes[node_id]
-            node.slot = self.free.pop()
-            self.slot_pos[node.slot] = node.position
+        additions = self._prepare_nodes(nodes)
+        count = len(additions)
+        if not count:
+            return
+        if len(self.free) < count:
+            self._grow(self.slots + max(count, self.slots))
+        slots = self.free[-count:][::-1]  # the same order as consecutive pop() calls
+        for node, slot in zip(additions.values(), slots):
+            node.slot = slot
+        if self._store_slot_positions:
+            positions = [node.position for node in additions.values()]
+            if count == 1:
+                self.slot_pos[slots[0]] = positions[0]
+            else:
+                # One host upload. Captured fallback attention keeps the original slot_pos storage.
+                rows = torch.tensor([slots, positions], device=self.slot_pos.device, dtype=torch.long)
+                self.slot_pos.index_copy_(0, rows[0], rows[1])
+        del self.free[-count:]
+        self._register_nodes(additions)
 
     def release(self, node_ids):
         slots = [self.nodes[node_id].slot for node_id in set(node_ids)]

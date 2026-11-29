@@ -37,6 +37,14 @@ def rejected(*argv):
 
 
 class Resolution(unittest.TestCase):
+    def test_generation_controls_are_checked_before_loading_a_model(self):
+        args = ("--model", "ouro-1.4b-thinking")
+        for flag, value in (("--max-total-tokens", "0"), ("--temperature", "nan"), ("--temperature", "-1")):
+            with self.subTest(flag=flag, value=value):
+                self.assertIn(flag, rejected(*args, flag, value))
+        self.assertIn("--top-p", rejected(*args, "--temperature", "0.6", "--top-p", "0"))
+        self.assertEqual(resolved(*args, "--temperature", "0", "--top-p", "0.9"), resolved(*args))
+
     def test_only_the_base_models_are_pinned(self):
         for name, entry in MODELS.items():
             with self.subTest(name=name):
@@ -94,7 +102,8 @@ class Resolution(unittest.TestCase):
 
     def test_inkling2_runs_its_pinned_checkpoint_without_sharing(self):
         """inkling-2-mini runs per-loop KV (the original target) and has no registry drafter; the shared
-        target and policy are refused."""
+        target and policy are refused. The variable-loop checkpoint takes --drafter-type (and its earlier
+        name --drafter-kind)."""
         entry = MODELS["inkling-2-mini"]
         expected = {"model": entry["repo_id"], "revision": entry["revision"], "drafter": None,
                     "kv_policy": "native"}
@@ -104,6 +113,9 @@ class Resolution(unittest.TestCase):
                          dict(expected, drafter="me/d@1"))
         self.assertEqual(resolved("--model", "inkling-2-mini", "--block-size", "1", "--kv-policy", "native"), expected)
         self.assertIn("inkling-2-mini has no published drafter", rejected("--model", "inkling-2-mini"))
+        for flag in ("--drafter-type", "--drafter-kind"):
+            self.assertEqual(resolved("--model", "inkling-2-mini-varloop", flag, "dflash2")["drafter"],
+                             "minseo25/2dsd-inkling-2-mini-varloop-dflash2-drafter")
         for extra in (("--target", "w64"), ("--kv-policy", "w64")):
             with self.subTest(extra=extra):
                 self.assertIn("per-loop KV only", rejected("--model", "inkling-2-mini", "--block-size", "1", *extra))
@@ -145,13 +157,6 @@ class Main(unittest.TestCase):
               redirect_stderr(err)):
             generate.main([*argv, "--prompt", "hi"])
         return built, chats, out.getvalue(), err.getvalue()
-
-    def test_a_humming_directory_comes_first_on_the_import_path(self):
-        """--humming DIR: the engine imports Humming (Inkling2's packed experts) from that directory."""
-        with patch.object(sys, "path", list(sys.path)):
-            self.run_main("--model", "inkling-2-mini", "--block-size", "1", "--humming", "/opt/humming",
-                          model_type="inkling2_loop")
-            self.assertEqual(sys.path[0], "/opt/humming")
 
     def test_the_engine_gets_the_resolved_arguments(self):
         built, _, out, err = self.run_main("--model", "dory1.0-4b", "--target", "original", model_type="dory")
