@@ -1,0 +1,5 @@
+#!/bin/sh
+# Use Inkling's packed GEMMs in this process and keep the project's generic vLLM runtime pinned.
+set -eu
+project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+exec uv run --project "$project" --locked --no-editable --with 'humming-kernels==0.1.20' python "$@"

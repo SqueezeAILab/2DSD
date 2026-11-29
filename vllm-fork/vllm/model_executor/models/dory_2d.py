@@ -31,7 +31,8 @@ whole context (``compact_prefix=False``).
 ``DoryTreeRunner`` materialises masked softmax scores over full per-plane
 histories: it defines the semantics that ``DoryGraphRunner`` (paged
 FlashAttention prefix reads, Triton tree attention, CUDA graphs) reproduces, and
-runs the CPU tests.
+runs the CPU tests. With both invariant and fixed-tree reductions enabled, the paged runner reduces the
+visible prefix and tree in absolute token order across commits, including sliding layers.
 """
 
 import functools
@@ -44,6 +45,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+from vllm.v1.spec_decode.looped_worker_resources import capture_graph
 
 EPS = 1e-6
 FEATURE_SUBLAYERS = (3, 19, 35, 51, 67)
@@ -713,8 +716,8 @@ class DoryTreeRunner:
     def embed(self, tokens):
         return F.embedding(tokens, self.w.embeddings)
 
-    def logits(self, hidden):
-        return F.linear(hidden, self.w.head).float() * self.w.head_scale
+    def logits(self, hidden, *, out=None):
+        return torch.mul(F.linear(hidden, self.w.head).float(), self.w.head_scale, out=out)
 
     def _rotate(self, x, positions, kind):
         cos, sin = self._rope[kind]
@@ -815,6 +818,9 @@ class DoryTreeRunner:
             out[index] = self._softmax_attend(q[index], sources)
         return out
 
+    def _prompt_attention(self, length):
+        return self._prefill_attention
+
     def _prefill_attention(self, stack, ordinal, plane, kind, q, k, v):
         """Native causal attention of the prompt; fills one prefix plane."""
         n = q.shape[0]
@@ -871,8 +877,10 @@ class DoryTreeRunner:
             (n, self.nf * self.H), device=self.device, dtype=self.dtype
         )
 
+        attend = self._prompt_attention(n)
+
         def native(stack, plane):
-            return lambda ordinal, kind, q, k, v: self._prefill_attention(
+            return lambda ordinal, kind, q, k, v: attend(
                 stack, ordinal, plane, kind, q, k, v
             )
 
@@ -1060,6 +1068,7 @@ class DoryGraphRunner(DoryTreeRunner):
         **kwargs,
     ):
         self._graphs, self._pools = {}, {}
+        self._graph_logits = None
         self.profile = profile  # synchronises around replays: for attribution only
         # The paged path reads prefix planes in whole splits (blocks of 16 positions).
         kwargs["max_len"] = -(-kwargs.get("max_len", 8192) // SPLIT) * SPLIT
@@ -1189,6 +1198,15 @@ class DoryGraphRunner(DoryTreeRunner):
             return (features,)
         return features.split([len(node_ids) for _, node_ids in spans])
 
+    def _logits_buffer(self, rows):
+        # Output views are valid until the next target call. A lazy runner can grow the buffer;
+        # earlier graphs still own their original view until that graph is released.
+        if getattr(self.logits, "__func__", None) is not DoryTreeRunner.logits:
+            return None  # an overridden head owns its transform, output dtype and allocation
+        if self._graph_logits is None or rows > self._graph_logits.shape[0]:
+            self._graph_logits = torch.empty(rows, self.w.head.shape[0], device=self.device, dtype=torch.float32)
+        return self._graph_logits[:rows]
+
     def _entry(self, phase, rows, width, capacity):
         key = (phase, rows, width, capacity)
         entry = self._graphs.get(key)
@@ -1212,6 +1230,8 @@ class DoryGraphRunner(DoryTreeRunner):
                 "twin": twin if cuda else None,
                 "views": {},
             }
+            if phase == "out" and self.use_cuda_graph:
+                entry["io"]["logits"] = self._logits_buffer(rows)
             self._graphs[key] = entry
         return entry
 
@@ -1328,13 +1348,17 @@ class DoryGraphRunner(DoryTreeRunner):
             }
         return plans
 
-    def _prefill_attention(self, stack, ordinal, plane, kind, q, k, v):
+    def _prompt_attention(self, length):
         if self.attention != "paged":
-            return super()._prefill_attention(stack, ordinal, plane, kind, q, k, v)
+            return super()._prompt_attention(length)
+        # All prompt layers and loop planes share this one cumulative-length pair.
+        cu = torch.tensor([0, length], device=self.device, dtype=torch.int32)
+        return functools.partial(self._paged_prompt_attention, cu)
+
+    def _paged_prompt_attention(self, cu, stack, ordinal, plane, kind, q, k, v):
         n = q.shape[0]
         self._store_prompt(stack, ordinal, plane, k, v)
         sliding = kind == "sliding_attention"
-        cu = torch.tensor([0, n], device=self.device, dtype=torch.int32)
         return self._flash_attention(
             q=q,
             k=k,
@@ -1555,6 +1579,7 @@ class DoryGraphRunner(DoryTreeRunner):
         """One phase over the rows of ``io``. Inputs and results other than the
         readouts are node state on the device; a body never reads a row it writes,
         so running it again leaves the same state."""
+        logits_buffer = io.get("logits")
         meta = io["meta"]
         io = self._unpack(io)
         slots, rows = io["slots"], self.max_nodes + 1
@@ -1576,7 +1601,7 @@ class DoryGraphRunner(DoryTreeRunner):
         state = self._states[self._state_base[io["planes"]] + slots]
         hidden, taps = self._blocks("out", state, io, capacity)
         self._features_high[io["planes"] * rows + slots] = taps[0]
-        logits = self.logits(hidden)
+        logits = self.logits(hidden) if logits_buffer is None else self.logits(hidden, out=logits_buffer)
         return {"logits": logits, "argmax": logits.argmax(-1)}
 
     def _execute(self, phase, entry):
@@ -1592,8 +1617,14 @@ class DoryGraphRunner(DoryTreeRunner):
             if phase not in self._pools:
                 self._pools[phase] = torch.cuda.graph_pool_handle()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pools[phase]):
-                entry["out"] = self._body(phase, entry["io"], entry["capacity"])
+            try:
+                with capture_graph(graph, self.device, pool=self._pools[phase]):
+                    entry["out"] = self._body(phase, entry["io"], entry["capacity"])
+            except BaseException:
+                # An invalidated capture can leave the entire phase pool recording.
+                self._pools.pop(phase, None)
+                self._graphs = {key: value for key, value in self._graphs.items() if key[0] != phase}
+                raise
             entry["graph"] = graph
             self.stats["graph_captures"] += 1
             self.stats["capture_seconds"] += time.perf_counter() - begun
@@ -1629,6 +1660,7 @@ class DoryGraphRunner(DoryTreeRunner):
         length = self.max_len if length is None else min(length, self.max_len)
         row_buckets = [b for b in ROW_BUCKETS if b < rows]
         row_buckets.append(_bucket(rows, ROW_BUCKETS))
+        self._logits_buffer(row_buckets[-1])
         widths = [b for b in PATH_BUCKETS if b < width]
         widths.append(_bucket(width, PATH_BUCKETS))
         capacities = {self._capacity(n) for n in range(1, length + 1, SPLIT)}

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The 2DSD Authors
-"""Tensor movement for padded loop-context drafting."""
+"""Tensor movement for padded loop-context drafting, and the kernels of a DFlash-2 drafter."""
 
 import torch
 
@@ -269,16 +269,76 @@ def add_rms_norm(a, b, weight, eps):
 
 
 @triton.jit
+def _corrected_max(logits, bias, maxima, logit_stride, logit_col_stride, bias_stride, bias_col_stride, chunks,
+                   VOCAB: tl.constexpr, CHUNK: tl.constexpr):
+    row, chunk = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    col = chunk * CHUNK + tl.arange(0, CHUNK)
+    valid = col < VOCAB
+    a = tl.load(logits + row * logit_stride + col * logit_col_stride, valid, other=0)
+    b = tl.load(bias + row * bias_stride + col * bias_col_stride, valid, other=0).to(a.dtype)
+    # Preserve both rounding points of `(logits + bias.to(logits.dtype)).argmax(-1)`.
+    score = (a.to(tl.float32) + b.to(tl.float32)).to(a.dtype).to(tl.float32)
+    bits = score.to(tl.uint32, bitcast=True)
+    bits = tl.where(score == 0, 0, bits).to(tl.uint32)
+    ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000).to(tl.uint32)
+    ordered = tl.where(score != score, 0xffffffff, ordered).to(tl.uint32)
+    # Torch chooses the first column on ties, including when several columns are NaN.
+    key = (ordered.to(tl.uint64) << 32) | (0xffffffff - col.to(tl.uint32)).to(tl.uint64)
+    tl.store(maxima + row * chunks + chunk, tl.max(tl.where(valid, key, 0).to(tl.uint64), axis=0))
+
+
+@triton.jit
+def _winner_embedding(maxima, ids, table, tokens, embeddings, chunks, id_stride, RANK: tl.constexpr,
+                      BLOCK: tl.constexpr, WIDTH: tl.constexpr, MAPPED: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    chunk = tl.arange(0, BLOCK)
+    best = tl.max(tl.load(maxima + row * chunks + chunk, chunk < chunks, other=0).to(tl.uint64), axis=0)
+    token = (0xffffffff - best.to(tl.uint32)).to(tl.int64)
+    if MAPPED:
+        token = tl.load(ids + token * id_stride)
+    tl.store(tokens + row, token)
+    col = tl.arange(0, WIDTH)
+    value = tl.load(table + token * RANK + col, col < RANK, other=0)
+    tl.store(embeddings + row * RANK + col, value, col < RANK)
+
+
+def corrected_argmax_embedding(logits, bias, table, ids=None):
+    """First argmax of the rounded score sum and the corresponding vanilla Markov input for the next slot."""
+    rows, vocab = logits.shape
+    rank = table.shape[1]
+    chunk = 1024
+    chunks = triton.cdiv(vocab, chunk)
+    maxima = torch.empty((rows, chunks), device=logits.device, dtype=torch.uint64)
+    tokens = torch.empty(rows, device=logits.device, dtype=torch.long)
+    embeddings = table.new_empty(rows, rank)
+    _corrected_max[(rows, chunks)](logits, bias, maxima, *logits.stride(), *bias.stride(), chunks, vocab, chunk)
+    _winner_embedding[(rows,)](maxima, ids if ids is not None else tokens, table, tokens, embeddings,
+                               chunks, ids.stride(0) if ids is not None else 1, rank,
+                               triton.next_power_of_2(chunks), triton.next_power_of_2(rank),
+                               ids is not None)
+    return tokens, embeddings
+
+
+@triton.jit
+def _argmax_pair(x, i, y, j):
+    # torch.argmax picks the first NaN in preference to any finite or infinite value.
+    x_nan, y_nan = x != x, y != y
+    left = (x > y) | (x_nan & ~y_nan) | (((x == y) | (x_nan & y_nan)) & (i < j))
+    return tl.where(left, x, y), tl.where(left, i, j)
+
+
+@triton.jit
 def _scaled_max(logits, scale, out_value, out_index, row_stride, chunks, VOCAB: tl.constexpr,
-                CHUNK: tl.constexpr, SCALED: tl.constexpr):
+                CHUNK: tl.constexpr, SCALED: tl.constexpr, LOGIT_STRIDE: tl.constexpr, SCALE_STRIDE: tl.constexpr):
     row, chunk = tl.program_id(0).to(tl.int64), tl.program_id(1)
     columns = chunk * CHUNK + tl.arange(0, CHUNK)
     mask = columns < VOCAB
-    x = tl.load(logits + row * row_stride + columns, mask=mask, other=float("-inf")).to(tl.float32)
+    x = tl.load(logits + row * row_stride + columns * LOGIT_STRIDE, mask=mask, other=float("-inf")).to(tl.float32)
     if SCALED:
-        x = x * tl.load(scale + columns, mask=mask, other=1.0)
-    tl.store(out_value + row * chunks + chunk, tl.max(x, axis=0))
-    tl.store(out_index + row * chunks + chunk, (tl.argmax(x, axis=0) + chunk * CHUNK).to(tl.int64))
+        x = x * tl.load(scale + columns * SCALE_STRIDE, mask=mask, other=1.0)
+    best, index = tl.reduce((x, columns), axis=0, combine_fn=_argmax_pair)
+    tl.store(out_value + row * chunks + chunk, best)
+    tl.store(out_index + row * chunks + chunk, index)
 
 
 @triton.jit
@@ -286,7 +346,9 @@ def _first_max(value, index, out, chunks, CHUNKS: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     columns = tl.arange(0, CHUNKS)
     x = tl.load(value + row * chunks + columns, mask=columns < chunks, other=float("-inf"))
-    tl.store(out + row, tl.load(index + row * chunks + tl.argmax(x, axis=0)))
+    ids = tl.load(index + row * chunks + columns, mask=columns < chunks, other=0x7fffffff)
+    _, best = tl.reduce((x, ids), axis=0, combine_fn=_argmax_pair)
+    tl.store(out + row, best)
 
 
 def scaled_argmax(logits, scale=None, chunk=4096):
@@ -300,7 +362,8 @@ def scaled_argmax(logits, scale=None, chunk=4096):
     index = torch.empty(rows, chunks, device=logits.device, dtype=torch.long)
     out = torch.empty(rows, device=logits.device, dtype=torch.long)
     _scaled_max[(rows, chunks)](logits, logits if scale is None else scale, value, index, logits.stride(0), chunks,
-                                VOCAB=vocab, CHUNK=chunk, SCALED=scale is not None)
+                                VOCAB=vocab, CHUNK=chunk, SCALED=scale is not None,
+                                LOGIT_STRIDE=logits.stride(1), SCALE_STRIDE=1 if scale is None else scale.stride(0))
     _first_max[(rows,)](value, index, out, chunks, CHUNKS=triton.next_power_of_2(chunks))
     return out
 
@@ -389,4 +452,113 @@ def local_merge_attention(q, keys, values, gather, bounds, prefix_out, prefix_ls
         ROWS=max(16, triton.next_power_of_2(block)),
         KEYS=max(16, triton.next_power_of_2(limit)),
     )
+    return out
+
+
+@triton.jit
+def _conv_row(x, kernels, base, row, slot, columns, mask, SIDE: tl.constexpr, TAPS: tl.constexpr,
+              GROUP: tl.constexpr, WIDTH: tl.constexpr):
+    """Row ``row`` of the grouped dynamic causal convolution, as FP32."""
+    groups = WIDTH // GROUP
+    delta = kernels + (row * 2 + SIDE) * TAPS * groups
+    total = tl.zeros_like(columns).to(tl.float32)
+    for tap in tl.static_range(TAPS):
+        value = tl.load(x + (row - tap) * WIDTH + columns, mask=mask & (slot >= tap), other=0).to(tl.float32)
+        coefficient = (tl.load(base + tap * WIDTH + columns, mask=mask, other=0).to(tl.float32)
+                       + tl.load(delta + tap * groups + columns // GROUP, mask=mask, other=0).to(tl.float32))
+        total += value * coefficient
+    return total
+
+
+@triton.jit
+def _grouped_conv(x, kernels, base, slots, out, SIDE: tl.constexpr, TAPS: tl.constexpr, GROUP: tl.constexpr,
+                  WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.arange(0, BLOCK)
+    mask = columns < WIDTH
+    total = _conv_row(x, kernels, base, row, tl.load(slots + row), columns, mask, SIDE, TAPS, GROUP, WIDTH)
+    tl.store(out + row * WIDTH + columns, total.to(out.dtype.element_ty), mask=mask)
+
+
+def grouped_conv(x, kernels, base, slots, side, group):
+    """DFlash-2's grouped dynamic causal convolution over the rows of draft blocks, in one launch.
+
+    out[r, c] = sum over taps t <= slots[r] of x[r - t, c] * (base[t, c] + kernels[r, side, t, c // group]):
+    ``x`` [R, width] holds the blocks row after row, ``slots`` [R] each row's place in its block, ``base``
+    [taps, width] the static kernel and ``kernels`` [R, 2 * taps * (width // group)] the dynamic ones of the
+    input (side 0) and output (side 1) convolutions. The sum is FP32 and rounded once.
+    """
+    rows, width = x.shape
+    out = torch.empty_like(x)
+    if rows:
+        _grouped_conv[(rows,)](x, kernels, base, slots, out, SIDE=side, TAPS=base.shape[0], GROUP=group,
+                               WIDTH=width, BLOCK=triton.next_power_of_2(width))
+    return out
+
+
+@triton.jit
+def _grouped_conv_add_rms_norm(x, kernels, base, slots, residual, weight, out_sum, out_norm, eps,
+                               TAPS: tl.constexpr, GROUP: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.arange(0, BLOCK)
+    mask = columns < WIDTH
+    dtype = x.dtype.element_ty
+    update = _conv_row(x, kernels, base, row, tl.load(slots + row), columns, mask, 1, TAPS, GROUP, WIDTH)
+    # Rounded where the separate kernels round: the convolution's output, then the sum.
+    y = (tl.load(residual + row * WIDTH + columns, mask=mask, other=0).to(tl.float32)
+         + update.to(dtype).to(tl.float32)).to(dtype)
+    tl.store(out_sum + row * WIDTH + columns, y, mask=mask)
+    y = y.to(tl.float32)
+    scale = tl.rsqrt(tl.sum(y * y, axis=0) / WIDTH + eps)
+    w = tl.load(weight + columns, mask=mask, other=0).to(tl.float32)
+    tl.store(out_norm + row * WIDTH + columns, (y * scale * w).to(dtype), mask=mask)
+
+
+def grouped_conv_add_rms_norm(x, kernels, base, slots, group, residual, weight, eps):
+    """``add_rms_norm(residual, grouped_conv(x, ..., side=1), weight, eps)`` in one launch, bitwise: the sum of
+    a residual stream and a sublayer's convolved output, and that sum's RMS norm."""
+    rows, width = x.shape
+    out_sum, out_norm = torch.empty_like(x), torch.empty_like(x)
+    if rows:
+        _grouped_conv_add_rms_norm[(rows,)](x, kernels, base, slots, residual, weight, out_sum, out_norm, eps,
+                                            TAPS=base.shape[0], GROUP=group, WIDTH=width,
+                                            BLOCK=triton.next_power_of_2(width))
+    return out_sum, out_norm
+
+
+@triton.jit
+def _candidate_walk(values, ids, projected, predecessor, successor, heads, out, slots, top, rank,
+                    TOP: tl.constexpr, RANK: tl.constexpr):
+    block = tl.program_id(0).to(tl.int64)
+    columns = tl.arange(0, RANK)
+    places = tl.arange(0, TOP)
+    in_rank, in_top = columns < rank, places < top
+    previous = tl.load(heads + block)
+    for slot in range(slots):
+        row = block * slots + slot
+        context = (tl.load(predecessor + previous * rank + columns, mask=in_rank, other=0).to(tl.float32)
+                   * tl.load(projected + row * rank + columns, mask=in_rank, other=0).to(tl.float32))
+        candidates = tl.load(ids + row * top + places, mask=in_top, other=0)
+        rows = tl.load(successor + candidates[:, None] * rank + columns[None, :],
+                       mask=in_top[:, None] & in_rank[None, :], other=0).to(tl.float32)
+        scores = (tl.load(values + row * top + places, mask=in_top, other=float("-inf")).to(tl.float32)
+                  + tl.sum(rows * context[None, :], axis=1))
+        previous = tl.load(ids + row * top + tl.argmax(scores, axis=0))
+        tl.store(out + row, previous)
+
+
+def candidate_walk(values, ids, projected, predecessor, successor, heads):
+    """DFlash-2's candidate selector over ``heads.shape[0]`` blocks of the same length, in one launch.
+
+    Per block, slot after slot: the token is the candidate ``ids[b, s, j]`` with the largest
+    values[b, s, j] + sum_r predecessor[previous, r] * projected[b, s, r] * successor[ids[b, s, j], r], the
+    first on ties, where ``previous`` is the block's ``heads`` token and then the token of the slot before.
+    ``values`` and ``ids`` are [B, S, K], ``projected`` [B, S, rank]; scores are FP32. Returns the tokens [B, S].
+    """
+    blocks, slots, top = ids.shape
+    rank = projected.shape[-1]
+    out = torch.empty(blocks, slots, device=ids.device, dtype=torch.long)
+    if blocks and slots:
+        _candidate_walk[(blocks,)](values, ids, projected, predecessor, successor, heads, out, slots, top, rank,
+                                   TOP=triton.next_power_of_2(top), RANK=triton.next_power_of_2(rank))
     return out

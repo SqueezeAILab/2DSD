@@ -177,6 +177,9 @@ class CacheConfig:
     gpu_memory_utilization. Note that kv_cache_memory_bytes
     (when not-None) ignores gpu_memory_utilization"""
 
+    fit_kv_cache_to_single_request: bool = False
+    """Bound a single-sequence, prefix-cache-free engine to its KV requirements."""
+
     kv_offloading_size: float | None = None
     """Size of the KV cache offloading buffer in GiB. When TP > 1, this is
     the total buffer size summed across all TP ranks. By default, this is set
@@ -204,6 +207,7 @@ class CacheConfig:
             # Runtime/derived knobs that don't affect compiled graph shape
             "gpu_memory_utilization",
             "kv_cache_memory_bytes",
+            "fit_kv_cache_to_single_request",
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",

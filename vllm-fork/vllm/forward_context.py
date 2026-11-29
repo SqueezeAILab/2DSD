@@ -161,6 +161,8 @@ class ForwardContext:
     # None for the flag (dummy runs, graph capture) means decode only.
     loop_kv_decode_lengths: torch.Tensor | None = None
     loop_kv_prefill_active: bool | None = None
+    # True only when the host scheduled complete prompts and no decode rows.
+    loop_kv_prefill_only: bool = field(default=False, kw_only=True)
 
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
@@ -229,6 +231,7 @@ def create_forward_context(
     is_padding: torch.Tensor | None = None,
     loop_kv_decode_lengths: torch.Tensor | None = None,
     loop_kv_prefill_active: bool | None = None,
+    loop_kv_prefill_only: bool = False,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -249,6 +252,7 @@ def create_forward_context(
         is_padding=is_padding,
         loop_kv_decode_lengths=loop_kv_decode_lengths,
         loop_kv_prefill_active=loop_kv_prefill_active,
+        loop_kv_prefill_only=loop_kv_prefill_only,
     )
 
 
@@ -281,6 +285,7 @@ def set_forward_context(
     is_padding: torch.Tensor | None = None,
     loop_kv_decode_lengths: torch.Tensor | None = None,
     loop_kv_prefill_active: bool | None = None,
+    loop_kv_prefill_only: bool = False,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -352,6 +357,7 @@ def set_forward_context(
         is_padding=is_padding,
         loop_kv_decode_lengths=loop_kv_decode_lengths,
         loop_kv_prefill_active=loop_kv_prefill_active,
+        loop_kv_prefill_only=loop_kv_prefill_only,
     )
 
     try:

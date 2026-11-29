@@ -16,9 +16,73 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from vllm.v1.spec_decode.looped_worker_resources import capture_graph
 from vllm.triton_utils import tl, triton
 
 from .ouro_2d import LoopResult, NativeOuro2DRunner
+from .ouro_paired_norm import apply_norm_pair, supports_norm_pairs
+
+
+@triton.jit
+def _rotate_tree_pair(data, low, high, valid, cosine, sine):
+    x = tl.load(data + low, valid, other=0).to(tl.float32)
+    y = tl.load(data + high, valid, other=0).to(tl.float32)
+    return x * cosine - y * sine, y * cosine + x * sine
+
+
+@triton.jit
+def _rotary_store_tree_kv(
+    query, key, value, positions, slots, angles, tree_key, tree_value,
+    QUERY_ROW: tl.constexpr, QUERY_HEAD: tl.constexpr,
+    KEY_ROW: tl.constexpr, KEY_HEAD: tl.constexpr,
+    VALUE_ROW: tl.constexpr, VALUE_HEAD: tl.constexpr,
+    KV_HEADS: tl.constexpr, HEAD_DIM: tl.constexpr, ROTARY_DIM: tl.constexpr,
+    NEOX: tl.constexpr, HALF_BLOCK: tl.constexpr, DIM_BLOCK: tl.constexpr,
+):
+    row, head = tl.program_id(0), tl.program_id(1)
+    pair = tl.arange(0, HALF_BLOCK)
+    valid = pair < ROTARY_DIM // 2
+    angle = angles + tl.load(positions + row).to(tl.int64) * ROTARY_DIM
+    cosine = tl.load(angle + pair, valid, other=0).to(tl.float32)
+    sine = tl.load(angle + ROTARY_DIM // 2 + pair, valid, other=0).to(tl.float32)
+    low = pair if NEOX else 2 * pair
+    high = ROTARY_DIM // 2 + pair if NEOX else 2 * pair + 1
+    q = query + row * QUERY_ROW + head * QUERY_HEAD
+    q_low, q_high = _rotate_tree_pair(q, low, high, valid, cosine, sine)
+    tl.store(q + low, q_low, valid)
+    tl.store(q + high, q_high, valid)
+
+    if head < KV_HEADS:
+        slot = tl.load(slots + row).to(tl.int64)
+        offset = (slot * KV_HEADS + head) * HEAD_DIM
+        k = key + row * KEY_ROW + head * KEY_HEAD
+        k_low, k_high = _rotate_tree_pair(k, low, high, valid, cosine, sine)
+        tl.store(tree_key + offset + low, k_low, valid & (slot >= 0))
+        tl.store(tree_key + offset + high, k_high, valid & (slot >= 0))
+        dims = tl.arange(0, DIM_BLOCK)
+        if ROTARY_DIM < HEAD_DIM:
+            tail = (dims >= ROTARY_DIM) & (dims < HEAD_DIM)
+            unrotated = tl.load(k + dims, tail, other=0)
+            tl.store(tree_key + offset + dims, unrotated, tail & (slot >= 0))
+        v = tl.load(
+            value + row * VALUE_ROW + head * VALUE_HEAD + dims, dims < HEAD_DIM, other=0,
+        )
+        tl.store(tree_value + offset + dims, v, (dims < HEAD_DIM) & (slot >= 0))
+
+
+def _store_rotary_tree_queries_and_kv(
+    query, key, value, positions, slots, angles, tree_key, tree_value, is_neox_style,
+):
+    """Rotate query in place and write K/V directly to their selected tree slots."""
+    rows, heads, dim = query.shape
+    rotary_dim = angles.shape[-1]
+    _rotary_store_tree_kv[(rows, heads)](
+        query, key, value, positions, slots, angles, tree_key, tree_value,
+        query.stride(0), query.stride(1), key.stride(0), key.stride(1),
+        value.stride(0), value.stride(1), key.shape[1], dim, rotary_dim,
+        is_neox_style, triton.next_power_of_2(rotary_dim // 2),
+        triton.next_power_of_2(dim), num_warps=4,
+    )
 
 
 @triton.jit(do_not_specialize=["prefix_begin"])
@@ -239,6 +303,7 @@ class TreeSpan:
     node_id: int
     loop: int
     hidden: torch.Tensor
+    features: torch.Tensor | None = None
 
 
 @dataclass(eq=False)
@@ -333,6 +398,22 @@ class NativeOuroTreeRunner:
         self.model = model
         self.use_fused_norm = use_fused_norm
         self.use_fused_rope = use_fused_rope
+        self._can_pair_norms = supports_norm_pairs(self.prefix)
+        self._can_store_rotary_kv = False
+        if self.prefix._flash is not None and torch.version.cuda is not None:
+            from vllm import envs
+            from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
+
+            self._can_store_rotary_kv = not envs.VLLM_BATCH_INVARIANT and all(
+                getattr(type(rope), "forward_cuda", None) is RotaryEmbedding.forward_cuda
+                and not rope.use_flashinfer
+                and rope.head_size == self.prefix.head_dim
+                and rope.cos_sin_cache.is_contiguous()
+                and rope.cos_sin_cache.shape[-1] == rope.rotary_dim
+                and 0 < rope.rotary_dim <= rope.head_size
+                and rope.rotary_dim % 2 == 0
+                for rope in (layer.self_attn.rotary_emb for layer in self.prefix.layers)
+            )
         # Shared-last targets read final-loop prefix KV outside each query's W band.
         policy = getattr(model.config, "loopedtf_kv_policy", "full")
         if policy not in ("full", "shared_last"):
@@ -676,23 +757,44 @@ class NativeOuroTreeRunner:
             inputs.transfer_event.record(torch.cuda.current_stream(self.device))
         torch.stack([span.hidden for span in spans], out=inputs.hidden)
 
-    def _attention(self, layer: int, q, k, v, inputs: _TreeInputs) -> torch.Tensor:
+    def _rope_attention(self, layer: int, attn, q, k, v, inputs: _TreeInputs):
+        rope = attn.rotary_emb
+        if (
+            self.prefix.use_fused_rope and self._can_store_rotary_kv
+            and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+        ):
+            count = q.shape[0]
+            q = q.view(count, self.heads, self.head_dim)
+            k = k.view(count, self.kv_heads, self.head_dim)
+            v = v.view_as(k)
+            _store_rotary_tree_queries_and_kv(
+                q, k, v, inputs.positions, inputs.slots, rope._match_cos_sin_cache_dtype(q),
+                self.k_tree[layer], self.v_tree[layer], rope.is_neox_style,
+            )
+            return self._attention(layer, q, k, v, inputs, cache_written=True)
+        q, k = self.prefix._apply_rope(rope, inputs.positions, q, k)
+        return self._attention(layer, q, k, v, inputs)
+
+    def _attention(
+        self, layer: int, q, k, v, inputs: _TreeInputs, *, cache_written=False,
+    ) -> torch.Tensor:
         count = q.shape[0]
         q = q.view(count, self.heads, self.head_dim)
         k = k.view(count, self.kv_heads, self.head_dim)
         v = v.view_as(k)
         if self.prefix._flash is not None:
-            cache_shape = (-1, 16, self.kv_heads, self.head_dim)
-            self.prefix._write_cache(
-                k,
-                v,
-                self.k_tree[layer].view(cache_shape),
-                self.v_tree[layer].view(cache_shape),
-                inputs.slots,
-                "auto",
-                self.prefix._scale,
-                self.prefix._scale,
-            )
+            if not cache_written:
+                cache_shape = (-1, 16, self.kv_heads, self.head_dim)
+                self.prefix._write_cache(
+                    k,
+                    v,
+                    self.k_tree[layer].view(cache_shape),
+                    self.v_tree[layer].view(cache_shape),
+                    inputs.slots,
+                    "auto",
+                    self.prefix._scale,
+                    self.prefix._scale,
+                )
             if self.window is not None:
                 return self._shared_attention(layer, q, inputs)
             prefix_output, lse = self.prefix._flash(
@@ -858,29 +960,32 @@ class NativeOuroTreeRunner:
             return self._forward_layers(inputs)
 
     def _forward_layers(self, inputs: _TreeInputs) -> LoopResult:
-        hidden = inputs.hidden.clone()
-        residual = None
+        residual = inputs.hidden.clone()
+        layers = self.prefix.layers
+        hidden = layers[0].input_layernorm(residual)
         features = torch.empty(
             hidden.shape[0], self.nf * self.H, device=self.device, dtype=self.dtype
         )
-        for idx, layer in enumerate(self.prefix.layers):
-            if residual is None:
-                residual = hidden
-                hidden = layer.input_layernorm(hidden)
-            else:
-                hidden, residual = layer.input_layernorm(hidden, residual)
+        paired = self._can_pair_norms and (
+            hidden.shape[0] < 256 or self.H <= 8 * 256
+        )
+        for idx, layer in enumerate(layers):
             attn = layer.self_attn
             qkv, _ = attn.qkv_proj(hidden)
             q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], -1)
-            q, k = self.prefix._apply_rope(attn.rotary_emb, inputs.positions, q, k)
-            hidden, _ = attn.o_proj(self._attention(idx, q, k, v, inputs))
-            hidden = layer.input_layernorm_2(hidden)
-            hidden, residual = layer.post_attention_layernorm(hidden, residual)
-            hidden = layer.post_attention_layernorm_2(layer.mlp(hidden))
+            hidden, _ = attn.o_proj(self._rope_attention(idx, attn, q, k, v, inputs))
+            hidden, residual = apply_norm_pair(
+                hidden, residual, layer.input_layernorm_2, layer.post_attention_layernorm,
+                None, paired,
+            )
+            next_norm = (layers[idx + 1].input_layernorm
+                         if idx + 1 < len(layers) else self.prefix.backbone.norm)
             slot = self.prefix._feature_slots.get(idx)
-            if slot is not None:
-                features[:, slot * self.H : (slot + 1) * self.H] = hidden + residual
-        hidden, _ = self.prefix.backbone.norm(hidden, residual)
+            tap = features[:, slot * self.H : (slot + 1) * self.H] if slot is not None else None
+            hidden, residual = apply_norm_pair(
+                layer.mlp(hidden), residual, layer.post_attention_layernorm_2,
+                next_norm, tap, paired,
+            )
         return LoopResult(hidden, features)
 
     def _capture(self, inputs: _TreeInputs) -> _TreeGraph:
@@ -894,7 +999,7 @@ class NativeOuroTreeRunner:
                 self._forward(inputs)
         torch.cuda.current_stream(self.device).wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with capture_graph(graph, self.device, stream=stream):
             result = self._forward(inputs)
         torch.cuda.current_stream(self.device).wait_stream(stream)
         self.stats["captures"] += 1

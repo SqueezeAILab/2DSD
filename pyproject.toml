@@ -24,6 +24,9 @@ dev = [
 ]
 
 [tool.uv]
+# The optional, per-process Humming 0.1.20 overlay reuses the locked Linux CUDA
+# 13 runtime. Its wheel requires a subset of Humming 0.1.10's runtime dependencies.
+dependency-metadata = [{ name = "humming-kernels", version = "0.1.20", requires-dist = [] }]
 package = false
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 

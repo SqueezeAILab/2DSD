@@ -16,6 +16,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from vllm.v1.spec_decode.looped_worker_resources import capture_graph
+
 
 def select_fa_version() -> int:
     """FlashAttention version of the 2D target and drafter attention calls.
@@ -67,6 +69,7 @@ class _Inputs:
     lengths: tuple[int, ...]
     loops: tuple[int, ...]
     transfer_event: Any = None
+    collect_features: bool = True
 
 
 @dataclass
@@ -325,10 +328,18 @@ class NativeOuro2DRunner:
             self._prefill_scratch = scratch, torch.zeros_like(scratch)
         try:
             hidden = self.embed(token_ids.to(device=self.device, dtype=torch.long))
+            features = None
+            combine = getattr(self, "combine_loop_features", None)
             for loop in range(self.R):
-                result = self.run(loop, 0, hidden)
+                if loop + 1 < self.R and getattr(self, "combine_loop_features", None) is None:
+                    # Only the normalized loop boundary feeds the next pass of an ordinary prompt.
+                    result = self._advance([Span(loop, 0, hidden)], collect_features=False)[0]
+                else:
+                    result = self.run(loop, 0, hidden)
                 hidden = result.hidden
-            return result
+                if combine is not None:
+                    features = combine(loop, features, result)
+            return result if combine is None else LoopResult(hidden, features)
         finally:
             self._prefill_scratch = None
 
@@ -513,6 +524,10 @@ class NativeOuro2DRunner:
             return rotary_emb.forward_cuda(positions, query, key)
         return rotary_emb(positions, query, key)
 
+    def _rope_attention(self, layer: int, attn, q, k, v, inputs: _Inputs):
+        q, k = self._apply_rope(attn.rotary_emb, inputs.positions, q, k)
+        return self._attention(layer, q, k, v, inputs)
+
     def _forward(self, inputs: _Inputs) -> LoopResult:
         with self._norm_context():
             return self._forward_layers(inputs)
@@ -522,8 +537,9 @@ class NativeOuro2DRunner:
         # inputs intact for warmup/capture and for subsequent graph replays.
         hidden = inputs.hidden.clone()
         residual = None
+        taps = self._feature_slots if inputs.collect_features else {}
         features = torch.empty(
-            hidden.shape[0], self.nf * self.H, device=self.device, dtype=self.dtype
+            hidden.shape[0], self.nf * self.H if taps else 0, device=self.device, dtype=self.dtype
         )
         for idx, layer in enumerate(self.layers):
             if residual is None:
@@ -534,14 +550,13 @@ class NativeOuro2DRunner:
             attn = layer.self_attn
             qkv, _ = attn.qkv_proj(hidden)
             q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
-            q, k = self._apply_rope(attn.rotary_emb, inputs.positions, q, k)
-            output = self._attention(idx, q, k, v, inputs)
+            output = self._rope_attention(idx, attn, q, k, v, inputs)
             hidden, _ = attn.o_proj(output)
             hidden = layer.input_layernorm_2(hidden)
             hidden, residual = layer.post_attention_layernorm(hidden, residual)
             hidden = layer.mlp(hidden)
             hidden = layer.post_attention_layernorm_2(hidden)
-            slot = self._feature_slots.get(idx)
+            slot = taps.get(idx)
             if slot is not None:
                 features[:, slot * self.H : (slot + 1) * self.H] = hidden + residual
         hidden, _ = self.backbone.norm(hidden, residual)
@@ -558,7 +573,7 @@ class NativeOuro2DRunner:
                 self._forward(inputs)
         torch.cuda.current_stream(self.device).wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with capture_graph(graph, self.device, stream=stream):
             output = self._forward(inputs)
         torch.cuda.current_stream(self.device).wait_stream(stream)
         self.stats["captures"] += 1
@@ -568,6 +583,9 @@ class NativeOuro2DRunner:
     @torch.inference_mode()
     def advance(self, spans: list[Span]) -> list[LoopResult]:
         """Advance all spans together and update only the participating histories."""
+        return self._advance(spans, collect_features=True)
+
+    def _advance(self, spans: list[Span], *, collect_features: bool) -> list[LoopResult]:
         if self.compact_prefix is not None and self._prefill_scratch is None:
             raise ValueError("Compact shared prefix decode requires the tree runner")
         self._validate_spans(spans)
@@ -591,6 +609,8 @@ class NativeOuro2DRunner:
         else:
             self.stats["graph_cache_fallbacks"] += int(wants_graph)
             inputs = self._make_inputs(spans)
+            # A captured shape can also serve direct run/advance calls that need every tap.
+            inputs.collect_features = collect_features
             output = self._forward(inputs)
         for span, length in zip(spans, inputs.lengths):
             self.length[span.loop] = span.start + length

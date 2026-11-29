@@ -4,7 +4,6 @@
 # (BUILD_2DSD.json) and keep maintained flash-attention/flashmla sources.
 
 import ctypes
-import hashlib
 import importlib.util
 import json
 import logging
@@ -42,45 +41,14 @@ logger = logging.getLogger(__name__)
 _twodsd_build = json.loads((ROOT_DIR / "BUILD_2DSD.json").read_text())
 
 
-def _twodsd_kernel_wheel(spec: dict) -> Path:
-    """Return the pinned upstream kernel wheel, downloading it once if needed.
-
-    TWODSD_KERNEL_WHEEL may point to a local copy; otherwise the wheel is cached
-    under TWODSD_CACHE_DIR (default ~/.cache/2dsd). The SHA256 is always checked.
-    """
-    import shutil
-    import tempfile
-    import urllib.request
-
-    explicit = os.environ.get("TWODSD_KERNEL_WHEEL")
-    if explicit:
-        wheel = Path(explicit)
-    else:
-        cache = Path(os.environ.get("TWODSD_CACHE_DIR", Path.home() / ".cache" / "2dsd"))
-        wheel = cache / spec["filename"]
-        if not wheel.is_file():
-            cache.mkdir(parents=True, exist_ok=True)
-            with (
-                urllib.request.urlopen(spec["url"]) as response,
-                tempfile.NamedTemporaryFile(dir=cache, delete=False) as part,
-            ):
-                shutil.copyfileobj(response, part)
-            os.replace(part.name, wheel)
-    if not wheel.is_file():
-        raise RuntimeError(f"Kernel wheel not found: {wheel}")
-    with wheel.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    if digest != spec["sha256"]:
-        raise RuntimeError(f"Pinned vLLM kernel wheel SHA256 mismatch: {wheel}")
-    return wheel
-
-
 os.environ["VLLM_VERSION_OVERRIDE"] = _twodsd_build["version"]
 if os.environ.get("VLLM_TARGET_DEVICE", "cuda") != "cuda":
     raise RuntimeError("The 2DSD build targets CUDA")
 if os.environ.get("TWODSD_COMPILE_KERNELS") != "1":
     os.environ["VLLM_PRECOMPILED_WHEEL_LOCATION"] = str(
-        _twodsd_kernel_wheel(_twodsd_build["kernel_wheel"])
+        load_module_from_path(
+            "pinned_kernel_wheel", ROOT_DIR / "tools" / "pinned_kernel_wheel.py"
+        ).resolve(_twodsd_build["kernel_wheel"])
     )
     os.environ["VLLM_USE_PRECOMPILED"] = "1"
 

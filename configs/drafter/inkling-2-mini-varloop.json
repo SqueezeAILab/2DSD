@@ -1,0 +1,24 @@
+{
+  "_comment": "Drafter for the variable-loop checkpoint inkling-2-mini-varloop (thinkingmachines/TML-d24-varloop-research, R = 3 passes, per-pass KV). As written it trains the DSpark drafter; --drafter-type dflash, dspark or dflash2 names the type. Pass --traces, --out; --micro-blocks 128 on an 80 GB card.",
+  "model": "inkling-2-mini-varloop",
+  "target": "original",
+  "target_tensor_cores": true,
+  "drafter": [
+    "dspark:5:1=0.5,2=0.25,3=0.25:dspark"
+  ],
+  "markov_head": "vanilla",
+  "markov_rank": 256,
+  "k_max": 8,
+  "blocks": 1024,
+  "micro_blocks": 256,
+  "seq_len": 16384,
+  "epochs": 10,
+  "reuse": 2,
+  "lr": 0.0006,
+  "muon_lr": 0.003,
+  "warmup": 0.04,
+  "eval_docs": 240,
+  "eval_stride": 48,
+  "log_every": 20,
+  "seed": 0
+}
