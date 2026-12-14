@@ -1,5 +1,5 @@
 {
-  "_comment": "Hugging Face repositories for each registry name. repo_id and revision identify the pinned base target and tokenizer. w64 identifies the shared-KV target. Dory serves both variants from its base checkpoint with configuration overrides. Inkling uses native KV and has only an original target. The drafters, dspark_drafters and dflash2_drafters maps select exports for each target variant. default_drafter_type names the drafter a run takes when a model has more than one type. Inkling-2-Mini has no registered drafter: pass --drafter or run block size one. Its variable-loop checkpoint is a separate model with its own traces and drafters.",
+  "_comment": "Hugging Face repositories for each registry name. repo_id and revision identify the pinned base target and tokenizer. w64 identifies the shared-KV target. Dory serves both variants from its base checkpoint with configuration overrides. Inkling uses native KV and has only an original target. The drafters, dspark_drafters and dflash2_drafters maps select the DFlash, DSpark and DFlash-2 exports of each target variant. default_drafter_type names the drafter a run takes when it names no type; a target without a drafter of that type runs the first type it has, in the order dflash, dspark, dflash2 (Nanbeige's original target: DFlash). Inkling-2-Mini has no registered drafter: pass --drafter or run block size one. Its variable-loop checkpoint is a separate model with its own traces and drafters.",
   "models": {
     "ouro-1.4b-thinking": {
       "repo_id": "ByteDance/Ouro-1.4B-Thinking",
@@ -10,6 +10,11 @@
       "drafters": {
         "w64": "minseo25/2dsd-ouro-1.4b-thinking-shared-kv-dflash-drafter",
         "original": "minseo25/2dsd-ouro-1.4b-thinking-dflash-drafter"
+      },
+      "default_drafter_type": "dflash2",
+      "dflash2_drafters": {
+        "w64": "minseo25/2dsd-ouro-1.4b-thinking-shared-kv-dflash2-drafter",
+        "original": "minseo25/2dsd-ouro-1.4b-thinking-dflash2-drafter"
       }
     },
     "ouro-2.6b-thinking": {
@@ -21,6 +26,11 @@
       "drafters": {
         "w64": "minseo25/2dsd-ouro-2.6b-thinking-shared-kv-dflash-drafter",
         "original": "minseo25/2dsd-ouro-2.6b-thinking-dflash-drafter"
+      },
+      "default_drafter_type": "dflash2",
+      "dflash2_drafters": {
+        "w64": "minseo25/2dsd-ouro-2.6b-thinking-shared-kv-dflash2-drafter",
+        "original": "minseo25/2dsd-ouro-2.6b-thinking-dflash2-drafter"
       }
     },
     "nanbeige4.2-3b": {
@@ -32,6 +42,10 @@
       "drafters": {
         "w64": "minseo25/2dsd-nanbeige4.2-3b-shared-kv-dflash-drafter",
         "original": "minseo25/2dsd-nanbeige4.2-3b-dflash-drafter"
+      },
+      "default_drafter_type": "dflash2",
+      "dflash2_drafters": {
+        "w64": "minseo25/2dsd-nanbeige4.2-3b-shared-kv-dflash2-drafter"
       }
     },
     "dory1.0-4b": {
@@ -43,6 +57,11 @@
       "drafters": {
         "w64": "minseo25/2dsd-dory1.0-4b-dflash-drafter",
         "original": "minseo25/2dsd-dory1.0-4b-dflash-drafter"
+      },
+      "default_drafter_type": "dflash2",
+      "dflash2_drafters": {
+        "w64": "minseo25/2dsd-dory1.0-4b-dflash2-drafter",
+        "original": "minseo25/2dsd-dory1.0-4b-dflash2-drafter"
       }
     },
     "inkling-2-mini": {

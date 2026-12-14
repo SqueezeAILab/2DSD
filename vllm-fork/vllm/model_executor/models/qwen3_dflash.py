@@ -330,6 +330,133 @@ class DFlashQwen3DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def dflash2_settings(config) -> dict | None:
+    """The DFlash-2 settings of a draft config (2DSD's export key ``loopedtf_drafter.dflash2``), or None for
+    a DFlash draft."""
+    return (getattr(config, "loopedtf_drafter", None) or {}).get("dflash2")
+
+
+class DFlash2GroupedConv(nn.Module):
+    """DFlash-2's grouped dynamic causal convolution over the rows of a query block (speculators'
+    ``grouped_dynamic_conv``): a row reads itself and the ``taps - 1`` rows before it in its block, every
+    channel group with a static kernel plus a kernel predicted from the sublayer's input row. One module
+    serves a sublayer's input (side 0) and its output (side 1), both with the kernels of the input.
+    Plain tensor operations, so the layer stays compilable and capturable in a CUDA graph."""
+
+    def __init__(self, hidden_size: int, taps: int, group: int, dtype: torch.dtype) -> None:
+        super().__init__()
+        if hidden_size % group:
+            raise ValueError("DFlash-2 convolution groups must divide the hidden size")
+        self.taps, self.group = taps, group
+        self.base_kernel = nn.Parameter(
+            torch.zeros(2, taps, hidden_size, dtype=dtype), requires_grad=False
+        )
+        self.kernel_projection = nn.Linear(
+            hidden_size, 2 * taps * (hidden_size // group), bias=False, dtype=dtype
+        )
+
+    def kernels(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.kernel_projection(hidden_states)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        kernels: torch.Tensor,
+        slots: torch.Tensor,
+        side: int,
+    ) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        grouped = hidden_states.view(rows, -1, self.group)
+        delta = kernels.view(rows, 2, self.taps, -1)[:, side]
+        base = self.base_kernel[side]
+        out = grouped * (base[0].view(1, -1, self.group) + delta[:, 0, :, None])
+        for tap in range(1, self.taps):
+            # Row r reads row r - tap of its own block; rows nearer the block's start than that read nothing.
+            coefficient = base[tap].view(1, -1, self.group) + delta[:, tap, :, None]
+            inside = (slots >= tap).view(-1, 1, 1).to(grouped.dtype)
+            out = out + torch.roll(grouped, tap, 0) * coefficient * inside
+        return out.view(rows, -1)
+
+
+class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
+    """A DFlash-2 layer: the DFlash layer with a grouped convolution on the input and on the output of the
+    attention and of the MLP, over the rows of each query block."""
+
+    def __init__(self, vllm_config: VllmConfig, *, config: Qwen3Config, taps: int, group: int, **kwargs) -> None:
+        super().__init__(vllm_config, config=config, **kwargs)
+        dtype = vllm_config.model_config.dtype
+        self.attention_conv = DFlash2GroupedConv(config.hidden_size, taps, group, dtype)
+        self.mlp_conv = DFlash2GroupedConv(config.hidden_size, taps, group, dtype)
+
+    def forward(  # type: ignore[override]
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        slots: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is not None:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        else:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+
+        kernels = self.attention_conv.kernels(hidden_states)
+        hidden_states = self.attention_conv(hidden_states, kernels, slots, 0)
+        hidden_states = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+        )
+        hidden_states = self.attention_conv(hidden_states, kernels, slots, 1)
+
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        kernels = self.mlp_conv.kernels(hidden_states)
+        hidden_states = self.mlp_conv(hidden_states, kernels, slots, 0)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp_conv(hidden_states, kernels, slots, 1)
+        return hidden_states, residual
+
+
+class DFlash2CandidateSelector(nn.Module):
+    """DFlash-2's candidate selector: the drafted token of a slot is, among the head's ``top_k`` tokens of
+    the slot, the one with the best logit plus a low-rank score given the token before it. Slots are decided
+    left to right; the token before the first drafted slot is the block's given token. FP32, as trained."""
+
+    def __init__(self, vocab_size: int, hidden_size: int, rank: int, top_k: int, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.top_k = top_k
+        self.predecessor_codebook = nn.Parameter(
+            torch.zeros(vocab_size, rank, dtype=dtype), requires_grad=False
+        )
+        self.successor_codebook = nn.Parameter(
+            torch.zeros(vocab_size, rank, dtype=dtype), requires_grad=False
+        )
+        self.hidden_projection = nn.Linear(hidden_size, rank, bias=False, dtype=dtype)
+
+    def forward(self, logits: torch.Tensor, hidden_states: torch.Tensor, heads: torch.Tensor) -> torch.Tensor:
+        """``logits`` [B, S, V] and backbone states [B, S, H] of the drafted slots of B blocks, ``heads`` [B]
+        the given token of each block -> the drafted tokens [B, S]."""
+        values, ids = logits.topk(self.top_k, dim=-1)
+        values = values.float()
+        projected = F.linear(hidden_states.float(), self.hidden_projection.weight.float())
+        if logits.is_cuda:  # the walk as one kernel launch, as the 2D runner's drafter runs it
+            from vllm.v1.spec_decode.looped_dflash_ops import candidate_walk
+
+            return candidate_walk(
+                values.contiguous(), ids.contiguous(), projected.contiguous(),
+                self.predecessor_codebook, self.successor_codebook, heads.contiguous(),
+            )
+        previous, tokens = heads, []
+        for slot in range(ids.shape[1]):
+            context = self.predecessor_codebook[previous].float() * projected[:, slot]
+            corrected = values[:, slot] + (
+                self.successor_codebook[ids[:, slot]].float() * context[:, None]
+            ).sum(-1)
+            previous = ids[:, slot].gather(1, corrected.argmax(-1, keepdim=True))[:, 0]
+            tokens.append(previous)
+        return torch.stack(tokens, 1)
+
+
 @support_torch_compile
 class DFlashQwen3Model(nn.Module):
     hf_to_vllm_mapper = WeightsMapper(
@@ -383,15 +510,36 @@ class DFlashQwen3Model(nn.Module):
         )
         self.has_separate_mask_embedding = False
 
+        # A DFlash-2 draft (2DSD's export with loopedtf_drafter.dflash2): convolutions inside every layer over
+        # the rows of each request's query block, and a candidate selector that decides the drafted tokens.
+        dflash2 = dflash2_settings(self.config)
+        self.candidate_selector: DFlash2CandidateSelector | None = None
+        # Query rows per request: the given token and the drafted slots.
+        self.query_rows = vllm_config.speculative_config.num_speculative_tokens + 1
+        if dflash2:
+            layer_class, layer_options = DFlash2Qwen3DecoderLayer, {
+                "taps": int(dflash2["conv_kernel_size"]),
+                "group": int(dflash2["conv_group_size"]),
+            }
+            self.candidate_selector = DFlash2CandidateSelector(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                int(dflash2["selector_rank"]),
+                int(dflash2["selector_top_k"]),
+                vllm_config.model_config.dtype,
+            )
+        else:
+            layer_class, layer_options = DFlashQwen3DecoderLayer, {}
         self.layers = nn.ModuleList(
             [
-                DFlashQwen3DecoderLayer(
+                layer_class(
                     current_vllm_config,
                     config=self.config,
                     layer_idx=layer_idx,
                     cache_config=current_vllm_config.cache_config,
                     quant_config=self.quant_config,
                     prefix=maybe_prefix(prefix, f"layers.{layer_idx + start_layer_id}"),
+                    **layer_options,
                 )
                 for layer_idx in range(self.config.num_hidden_layers)
             ]
@@ -625,12 +773,23 @@ class DFlashQwen3Model(nn.Module):
         hidden_states = input_embeds
 
         residual = None
-        for layer in self.layers:
-            hidden_states, residual = layer(
-                positions=positions,
-                hidden_states=hidden_states,
-                residual=residual,
-            )
+        if self.candidate_selector is not None:
+            # The query rows are request-major, query_rows per request: a row's place in its block.
+            slots = torch.arange(hidden_states.shape[0], device=hidden_states.device) % self.query_rows
+            for layer in self.layers:
+                hidden_states, residual = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                    slots=slots,
+                )
+        else:
+            for layer in self.layers:
+                hidden_states, residual = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                )
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
 
@@ -755,6 +914,25 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self.model.precompute_and_store_context_kv(
             context_states, context_positions, context_slot_mapping
         )
+
+    @property
+    def selects_draft_tokens(self) -> bool:
+        """A DFlash-2 draft: its candidate selector decides the drafted tokens, not the head's argmax."""
+        return self.model.candidate_selector is not None
+
+    def select_draft_tokens(self, hidden_states: torch.Tensor, heads: torch.Tensor) -> torch.Tensor:
+        """Greedy DFlash-2 drafts: backbone states [B * S, H] of the drafted slots (request-major) and the
+        given token of each request [B] -> the drafted tokens [B * S]."""
+        if self.draft_id_to_target_id is not None:
+            raise ValueError("The DFlash-2 selector needs the target's vocabulary")
+        logits = self.compute_logits(hidden_states)
+        blocks = heads.shape[0]
+        tokens = self.model.candidate_selector(
+            logits.view(blocks, -1, logits.shape[-1]),
+            hidden_states.view(blocks, -1, hidden_states.shape[-1]),
+            heads,
+        )
+        return tokens.reshape(-1)
 
     def combine_hidden_states(
         self,

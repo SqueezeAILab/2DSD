@@ -8,8 +8,10 @@
 ouro-2.6b-thinking, nanbeige4.2-3b, dory1.0-4b, inkling-2-mini, inkling-2-mini-varloop), a local
 checkpoint or a Hugging Face id. A registry name runs one of its targets with
 that target's drafter: --target w64 (default) is the shared-KV target and
---target original the base model. Dory runs its base checkpoint for both, with
-KV policy w64 (last-loop sharing) or native (per-loop KV), and one drafter. The
+--target original the base model. The paper's models run their DFlash-2 drafters;
+Nanbeige's base model, which has none, runs its DFlash drafter. Dory runs its base
+checkpoint for both, with KV policy w64 (last-loop sharing) or native (per-loop
+KV), and one drafter. The
 registry pins the base models' revisions. Explicit flags override the registry:
 --revision sets the revision of the selected target's repository, --drafter
 replaces the registry's drafter, and --kv-policy (Dory only) the policy that
@@ -62,9 +64,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--block-size", type=int, help="override the block size (1: no drafter)")
     parser.add_argument("--drafter-type", choices=registry.DRAFTER_TYPES,
-                        help="registry names only: the drafter of the target to run, dflash (the paper's; the default "
-                        "where the model has one), dspark or dflash2; with --drafter the type is read from the drafter's "
-                        "config.json file")
+                        help="registry names only: the drafter of the target to run, dflash, dspark or dflash2 "
+                        "(default: the model's default type in configs/models.json, dflash2 for the paper's models, "
+                        "where the target has one); with --drafter the type is read from the drafter's config.json "
+                        "file")
     parser.add_argument("--drafter-kind", dest="drafter_type", choices=registry.DRAFTER_TYPES,
                         help=argparse.SUPPRESS)  # the earlier name of --drafter-type
     parser.add_argument("--kv-policy", choices=("w64", "native"),

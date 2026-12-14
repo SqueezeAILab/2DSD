@@ -12,15 +12,18 @@ in identical order.
       --traces TRACES --out RUN [--resume]
 
   --drafter-type dflash|dspark|dflash2       the --config's drafter (its layers and depth weights) as that
-  type: its recipe, block length and epochs (16 and 6, 8 and 10, 8 and 20) unless --k-max or --epochs is given.
+  type: its recipe, block length and epochs (16 and 6, 8 and 10, dflash2_k_max and 20) unless --k-max or
+  --epochs is given. dflash2_k_max is 16 in the configs of the paper's models and 8 otherwise.
   --drafter NAME:LAYERS:D_WEIGHTS[:RECIPE]   e.g. drafter:5:1=0.5,2=0.125,3=0.125,4=0.25
   RECIPE is ce-dpace (default: DFlash, the paper's), dspark (DSpark with speculators' heads, loss and
   optimizers) or dflash2 (DFlash-2 with speculators' layers, candidate selector, loss and optimizers;
   training.drafter.model). All read the same features, blocks and anchor depths.
   A dflash2 drafter takes its recipe's learning rates and warm-up share unless --lr, --muon-lr or --warmup is
-  on the command line, and a run of dflash2 drafters only its block of 8 and its 20 epochs unless --k-max or
-  --epochs is: the config file's values are those of its DFlash drafter.
+  on the command line, and a run of dflash2 drafters only its block of --dflash2-k-max and its 20 epochs unless
+  --k-max or --epochs is: the config file's k_max and epochs are those of its DFlash drafter.
 Flags override the --config file. --resume continues after the last completed epoch saved in --out.
+PYTORCH_CUDA_ALLOC_CONF defaults to expandable_segments:True (the shared-KV replay otherwise runs out of
+memory from fragmentation); a value set in the environment is kept.
 """
 from __future__ import annotations
 
@@ -97,7 +100,10 @@ def build_parser():
                                           "Dory: its physical sublayer taps 3,19,35,51,67)")
     ap.add_argument("--k-max", type=int, default=16,
                     help="block length: the given token and the k_max - 1 tokens drafted after it (a run of "
-                         f"dflash2 drafters only: {DFLASH2['k_max']} unless given on the command line)")
+                         "dflash2 drafters only: --dflash2-k-max unless given on the command line)")
+    ap.add_argument("--dflash2-k-max", type=int, default=DFLASH2["k_max"],
+                    help="block length of a run of dflash2 drafters without --k-max on the command line (the "
+                         "configs of the paper's models: 16, the block of their released DFlash-2 drafters)")
     ap.add_argument("--blocks", type=int, default=1024, help="blocks per packed sequence and optimizer step")
     ap.add_argument("--micro-blocks", type=int, default=256, help="blocks per forward (gradient accumulation)")
     ap.add_argument("--seq-len", type=int, default=16384)
@@ -161,7 +167,7 @@ def apply_drafter_type(args, given=()):
     args.drafter = [f"{args.drafter_type}:{layers}:{weights}:{kind['recipe']}"]
     for name in ("k_max", "epochs"):
         if name not in given:
-            setattr(args, name, kind[name])
+            setattr(args, name, args.dflash2_k_max if (args.drafter_type, name) == ("dflash2", "k_max") else kind[name])
 
 
 def recipe_value(recipe, name, args, given=()):
@@ -180,15 +186,15 @@ def run_epochs(recipes, args, given=()):
 
 
 def run_block_length(recipes, args, given=()):
-    """The block length of a run, which its drafters share: --k-max (flag, --config or default), or the
-    dflash2 recipe's own when every drafter is one and the command line names no --k-max. A dflash2 drafter
-    next to another recipe's needs the flag: neither block is the other's."""
+    """The block length of a run, which its drafters share: --k-max (flag, --config or default), or
+    --dflash2-k-max (flag, --config or the recipe's 8) when every drafter is a dflash2 one and the command line
+    names no --k-max. A dflash2 drafter next to another recipe's needs the flag: neither block is the other's."""
     if "dflash2" not in recipes or "k_max" in given:
         return args.k_max
     if set(recipes) != {"dflash2"}:
         raise ValueError(f"the drafters of a run share its block length and dflash2 trains blocks of "
-                         f"{DFLASH2['k_max']}: pass --k-max to train it with the others' block")
-    return DFLASH2["k_max"]
+                         f"{args.dflash2_k_max}: pass --k-max to train it with the others' block")
+    return args.dflash2_k_max
 
 
 def build_optimizers(module, recipe, args, given=()):
@@ -272,6 +278,10 @@ def split(b, size):
 
 
 def main(argv=None):
+    # Before CUDA starts: the W64 replay's buffers fragment the default allocator (out of memory in the shared-KV
+    # targets' training). A setting in the environment, under either name, is kept.
+    if not ({"PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"} & set(os.environ)):
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     parser = build_parser()
     args = parse_with_config(parser, argv)
     given = flags_given(parser, argv)

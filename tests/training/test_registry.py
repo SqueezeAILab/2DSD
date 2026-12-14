@@ -150,6 +150,55 @@ class DrafterKinds(unittest.TestCase):
         self.assertEqual(registry.serving("inkling-2-mini-varloop", drafter_type="dspark")["drafter"], varloop[0])
 
 
+class PaperDrafters(unittest.TestCase):
+    PAPER = ("ouro-1.4b-thinking", "ouro-2.6b-thinking", "nanbeige4.2-3b", "dory1.0-4b")
+
+    def test_the_papers_models_run_dflash2_where_the_target_has_one(self):
+        """DFlash-2 by default; Nanbeige's base model has DFlash only and runs it; --drafter-type dflash runs
+        the DFlash drafters, and a named type the target lacks is an error rather than another drafter."""
+        for name in self.PAPER:
+            entry = registry.entry(name)
+            self.assertEqual(entry["default_drafter_type"], "dflash2")
+            for target in registry.VARIANTS:
+                with self.subTest(name=name, target=target):
+                    expected = entry["dflash2_drafters"].get(target) or entry["drafters"][target]
+                    self.assertEqual(registry.serving(name, target)["drafter"], expected)
+                    self.assertEqual(registry.serving(name, target, drafter_type="dflash")["drafter"],
+                                     entry["drafters"][target])
+        self.assertEqual(registry.serving("nanbeige4.2-3b", "original")["drafter"],
+                         "minseo25/2dsd-nanbeige4.2-3b-dflash-drafter")
+        with self.assertRaisesRegex(ValueError, "nanbeige4.2-3b has no published dflash2 drafter for its original"):
+            registry.serving("nanbeige4.2-3b", "original", drafter_type="dflash2")
+
+    def test_the_dflash2_repositories(self):
+        """Base: 2dsd-<model>-dflash2-drafter, shared: 2dsd-<model>-shared-kv-dflash2-drafter; Dory one for both
+        targets, Nanbeige the shared one only."""
+        published = {(name, variant): registry.pinned_drafter(name, variant, "dflash2")
+                     for name in self.PAPER for variant in registry.VARIANTS}
+        repo = lambda slug: (f"minseo25/2dsd-{slug}-dflash2-drafter", None)
+        self.assertEqual(published, {
+            ("ouro-1.4b-thinking", "original"): repo("ouro-1.4b-thinking"),
+            ("ouro-1.4b-thinking", "w64"): repo("ouro-1.4b-thinking-shared-kv"),
+            ("ouro-2.6b-thinking", "original"): repo("ouro-2.6b-thinking"),
+            ("ouro-2.6b-thinking", "w64"): repo("ouro-2.6b-thinking-shared-kv"),
+            ("nanbeige4.2-3b", "original"): None,
+            ("nanbeige4.2-3b", "w64"): repo("nanbeige4.2-3b-shared-kv"),
+            ("dory1.0-4b", "original"): repo("dory1.0-4b"),
+            ("dory1.0-4b", "w64"): repo("dory1.0-4b"),
+        })
+
+    def test_a_default_type_the_target_lacks_falls_back_in_type_order(self):
+        models = {"m": {"repo_id": "org/looped", "revision": "0" * 40, "family": "ouro", "loops": 4,
+                        "w64": "org/shared", "default_drafter_type": "dflash2",
+                        "drafters": {"w64": "org/dflash"}, "dspark_drafters": {"w64": "org/dspark", "original": "org/dspark-base"},
+                        "dflash2_drafters": {}}}
+        with patch.object(registry, "_registry", lambda: models):
+            self.assertEqual(registry.serving("m")["drafter"], "org/dflash")
+            self.assertEqual(registry.serving("m", "original")["drafter"], "org/dspark-base")
+            with self.assertRaisesRegex(ValueError, "no published dflash2 drafter"):
+                registry.serving("m", drafter_type="dflash2")
+
+
 class FamilyLookup(unittest.TestCase):
     def checkpoint(self, config):
         directory = tempfile.TemporaryDirectory()

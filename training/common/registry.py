@@ -7,7 +7,8 @@ Dory shares without adaptation: its W64 target is its pinned checkpoint, run wit
 overrides (vllm.v1.spec_decode.twodsd.dory_kv_policy), so both variants resolve to that checkpoint.
 Inkling2 runs per-loop KV only: its one target is the original checkpoint. The variable-loop checkpoint
 has DFlash-2 (its default), DSpark and DFlash drafters; Inkling-2-Mini has none, so a run names a drafter
-itself or uses block size one.
+itself or uses block size one. The paper's models default to their DFlash-2 drafters; a target without one
+(Nanbeige's original target) runs its DFlash drafter.
 """
 from __future__ import annotations
 
@@ -80,9 +81,9 @@ DRAFTER_TYPES = ("dflash", "dspark", "dflash2")
 def pinned_drafter(name, variant, drafter_type="dflash"):
     """(repo_id, revision) of the drafter of a registry target, or None for a model without one.
 
-    `drafter_type` "dflash" names the entry's `drafters` (the paper's), "dspark" its `dspark_drafters` and
-    "dflash2" its `dflash2_drafters`. A run that names no type takes the entry's `default_drafter_type`, or
-    the first of them that the model has (`serving`)."""
+    `drafter_type` "dflash" names the entry's `drafters`, "dspark" its `dspark_drafters` and "dflash2" its
+    `dflash2_drafters`. A run that names no type takes the entry's `default_drafter_type` where the target has
+    that type, otherwise the first type the target has (`serving`)."""
     if drafter_type not in DRAFTER_TYPES:
         raise ValueError(f"unknown drafter type {drafter_type!r}; choose from {', '.join(DRAFTER_TYPES)}")
     key = "drafters" if drafter_type == "dflash" else f"{drafter_type}_drafters"
@@ -134,9 +135,11 @@ def serving(spec, target=None, *, revision=None, drafter=None, kv_policy=None, w
     elif kv_policy is not None:
         raise ValueError(f"--kv-policy applies to Dory only, not {spec}")
     if drafter is None and with_drafter:
-        # Keep an existing public default stable as additional exports are published.
-        selected = drafter_type or entry(spec).get("default_drafter_type")
-        types = (selected,) if selected else DRAFTER_TYPES
+        # A named type is the only one tried. Without one, the entry's default type comes first and a target
+        # without a drafter of that type takes the first type it has (Nanbeige's original target: DFlash).
+        default = entry(spec).get("default_drafter_type")
+        types = ((drafter_type,) if drafter_type
+                 else (default, *(t for t in DRAFTER_TYPES if t != default)) if default else DRAFTER_TYPES)
         pin_drafter = next((pin for pin in (pinned_drafter(spec, target, t) for t in types) if pin), None)
         if pin_drafter is None:
             what = "drafter" if drafter_type in (None, "dflash") else f"{drafter_type} drafter"

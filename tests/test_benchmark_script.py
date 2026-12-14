@@ -21,6 +21,11 @@ spec.loader.exec_module(benchmark)
 MODELS = json.loads((ROOT / "configs" / "models.json").read_text())["models"]
 
 
+def default_drafter(entry, target):
+    """The drafter a registry target runs without --drafter-type: DFlash-2 where the target has one, else DFlash."""
+    return (entry.get("dflash2_drafters") or {}).get(target) or entry["drafters"][target]
+
+
 class Helpers(unittest.TestCase):
     def test_request_seed_is_the_paper_rule(self):
         # sha256("0:gsm8k/main/test/row:0:0")[:4], little endian.
@@ -103,6 +108,7 @@ class FakeEngines:
         self.expert_backend = "eager"  # twodsd.inkling2_expert_backend of that runtime
         self.best, self.schedules = {}, []  # twodsd.best_schedule; the stage and depths each engine was given
         self.proposal_top_p = []
+        self.speculative = []  # the speculative_config of each LLM (None: plain decoding)
         engines = self
 
         class TwoDSD:
@@ -130,6 +136,7 @@ class FakeEngines:
             def __init__(self, **options):
                 engines.constructed.append({"model": options["model"], "revision": options["revision"],
                                             "kv_policy": options["kv_policy"]})
+                engines.speculative.append(options.get("speculative_config"))
                 self.llm_engine = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace()))
 
             def get_tokenizer(self):
@@ -148,6 +155,7 @@ class FakeEngines:
         api = importlib.util.module_from_spec(api_spec)
         api_spec.loader.exec_module(api)
         twodsd._config = api._config
+        twodsd.preset = api.preset
 
         def fake_model_type(model, revision=None):
             engines.model_types.append(model)
@@ -178,7 +186,8 @@ class BenchmarkRun(unittest.TestCase):
 
     def run_benchmark(self, *extra, method="2dsd", out=None, model="m", drafter="d"):
         argv = ["--method", method, "--model", model, "--prompts", str(self.prompts), "--out", str(out or self.out),
-                "--warmup", "0", *(["--drafter", drafter] if method == "2dsd" and drafter else []), *extra]
+                "--warmup", "0", *(["--drafter", drafter] if method in ("2dsd", "dflash") and drafter else []),
+                *extra]
         self.stderr = io.StringIO()
         with (patch.dict(sys.modules, self.engines.modules), patch.dict(os.environ),
               patch.object(benchmark, "eos_ids", return_value=[2]),
@@ -302,7 +311,7 @@ class RegistryNames(BenchmarkRun):
         entry = MODELS[model]
         repo, revision = ((entry["repo_id"], entry["revision"]) if target == "original" or entry["w64"] is None
                           else (entry["w64"], None))
-        drafter = entry["drafters"][target] if method == "2dsd" else None
+        drafter = default_drafter(entry, target) if method == "2dsd" else None
         kv_policy = {"w64": "w64", "original": "native"}[target] if entry["family"] == "dory" else None
         return {"model": repo, "revision": revision, "drafter": drafter, "kv_policy": kv_policy}
 
@@ -329,12 +338,13 @@ class RegistryNames(BenchmarkRun):
                 with self.subTest(target=target, method=method):
                     out = self.root / f"dory-{method}-{target}.jsonl"
                     self.run_benchmark("--target", target, method=method, model="dory1.0-4b", drafter=None, out=out)
-                    drafter = entry["drafters"]["w64"] if method == "2dsd" else None
+                    drafter = entry["dflash2_drafters"]["w64"] if method == "2dsd" else None
                     self.assertEqual(self.identity(out), {"model": entry["repo_id"], "revision": entry["revision"],
                                                           "drafter": drafter, "kv_policy": kv_policy})
                     self.assertEqual(self.engines.constructed[-1]["kv_policy"], kv_policy)
                     self.assertEqual(self.lines(out)[0]["kv_policy"], kv_policy)
-        self.assertEqual(entry["drafters"]["w64"], entry["drafters"]["original"])  # one drafter, both targets
+        for kind in ("drafters", "dflash2_drafters"):  # one drafter, both targets
+            self.assertEqual(entry[kind]["w64"], entry[kind]["original"])
         self.assertEqual(self.engines.model_types, [])
 
     def test_block_size_one_runs_no_drafter(self):
@@ -432,6 +442,74 @@ class RegistryNames(BenchmarkRun):
         with self.assertRaises(SystemExit):  # the original target is another run
             self.run_benchmark("--target", "original", model="ouro-1.4b-thinking", drafter=None)
         self.assertIn("different drafter, model, revision", self.stderr.getvalue())
+
+
+class DFlashBaseline(BenchmarkRun):
+    """--method dflash: vLLM's engine of --method ar with the drafter attached (the DFlash-2 baseline)."""
+
+    def test_rows_carry_the_method_drafter_and_block(self):
+        sha = hashlib.sha256(self.prompts.read_bytes()).hexdigest()
+        self.run_benchmark("--temperature", "0.6", "--top-p", "0.95", method="dflash")
+        expected = {"model": "m", "revision": None, "drafter": "d", "method": "dflash", "temperature": 0.6,
+                    "top_p": 0.95, "seed": 0, "stage": None, "block_size": 16, "d1": None, "d2": None,
+                    "kv_policy": None, "prompts_sha256": sha}
+        rows = self.lines()
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(row["run_identity"] == expected and row["method"] == "dflash" for row in rows))
+        self.assertEqual(self.engines.speculative, [{"method": "dflash", "model": "d", "num_speculative_tokens": 15,
+                                                     "max_model_len": 8, "draft_sample_method": "greedy"}])
+        self.assertEqual(self.engines.generated, [1, 1, 1, 1])  # one request at a time, as --method ar
+        # Another block or another drafter is another run.
+        for extra, drafter in ((("--block-size", "8"), "d"), ((), "other")):
+            with self.subTest(extra=extra, drafter=drafter), self.assertRaises(SystemExit):
+                self.run_benchmark(*extra, method="dflash", drafter=drafter)
+            self.assertIn("holds results of another run", self.stderr.getvalue())
+        self.run_benchmark("--block-size", "8", method="dflash", out=self.root / "k8.jsonl")
+        self.assertEqual(self.engines.speculative[-1]["num_speculative_tokens"], 7)
+        self.assertEqual(self.lines(self.root / "k8.jsonl")[0]["run_identity"]["block_size"], 8)
+        self.run_benchmark(method="ar", out=self.root / "ar.jsonl")
+        self.assertIsNone(self.engines.speculative[-1])  # plain decoding has no drafter
+
+    def test_registry_names_run_the_drafter_of_the_target(self):
+        """DFlash-2 by default and DFlash with --drafter-type dflash; Nanbeige's base model has DFlash only. Dory
+        runs its one drafter on both targets with the target's KV policy."""
+        ouro, nanbeige, dory = (MODELS[name] for name in ("ouro-1.4b-thinking", "nanbeige4.2-3b", "dory1.0-4b"))
+        cases = (("ouro-1.4b-thinking", ("--target", "original"), ouro["dflash2_drafters"]["original"], None),
+                 ("ouro-1.4b-thinking", ("--target", "original", "--drafter-type", "dflash"),
+                  ouro["drafters"]["original"], None),
+                 ("ouro-1.4b-thinking", (), ouro["dflash2_drafters"]["w64"], None),
+                 ("nanbeige4.2-3b", ("--target", "original"), nanbeige["drafters"]["original"], None),
+                 ("nanbeige4.2-3b", (), nanbeige["dflash2_drafters"]["w64"], None),
+                 ("dory1.0-4b", ("--target", "original"), dory["dflash2_drafters"]["original"], "native"),
+                 ("dory1.0-4b", ("--target", "w64"), dory["dflash2_drafters"]["w64"], "w64"))
+        for model, extra, drafter, kv_policy in cases:
+            with self.subTest(model=model, extra=extra):
+                out = self.root / f"{model}-{len(self.engines.speculative)}.jsonl"
+                self.run_benchmark(*extra, "--limit", "1", method="dflash", model=model, drafter=None, out=out)
+                identity = self.lines(out)[0]["run_identity"]
+                self.assertEqual((identity["drafter"], identity["kv_policy"], identity["method"]),
+                                 (drafter, kv_policy, "dflash"))
+                self.assertEqual(self.engines.speculative[-1]["model"], drafter)
+                self.assertEqual(self.engines.constructed[-1]["kv_policy"], kv_policy)
+
+    def test_unsupported_runs_fail_before_engine_startup(self):
+        cases = ((("--drafter-type", "dspark"), "ouro-1.4b-thinking", None, "DFlash and DFlash-2 drafters only"),
+                 (("--block-size", "1"), "m", "d", "blocks of at least 2"),
+                 (("--stage", "stage1"), "m", "d", "--stage applies to --method 2dsd"),
+                 (("--d1", "2"), "m", "d", "--d1 applies to --method 2dsd"),
+                 ((), "m", None, "--method dflash needs --drafter"),
+                 ((), "inkling-2-mini-varloop", None, "no Inkling2 model"),
+                 ((), "inkling-2-mini", "d", "no Inkling2 model"))
+        for extra, model, drafter, message in cases:
+            with self.subTest(extra=extra, model=model), self.assertRaises(SystemExit):
+                self.run_benchmark(*extra, method="dflash", model=model, drafter=drafter)
+            self.assertIn(message, self.stderr.getvalue())
+        self.engines = FakeEngines(model_type="inkling2_loop")  # an Inkling2 checkpoint outside the registry
+        with self.assertRaises(SystemExit):
+            self.run_benchmark(method="dflash", model="org/varloop")
+        self.assertIn("no Inkling2 model", self.stderr.getvalue())
+        self.assertEqual(self.engines.constructed, [])
+        self.assertFalse(self.out.exists())
 
 
 class Inkling2(BenchmarkRun):
@@ -656,15 +734,48 @@ class Inkling2(BenchmarkRun):
         self.run_benchmark("--limit", "1", method="ar", out=plain, **base)
         self.assertIsNone(self.lines(plain)[0]["run_identity"]["stage"])
 
+    def test_block_size_one_runs_the_family_s_loopspec_schedule(self):
+        """--block-size 1 alone runs LoopSpec: the family's preset, named and recorded, also where a drafting
+        run takes a faster schedule (Ouro-1.4B). So it is the same run as one that names that schedule."""
+        self.engines.best = {"stage": "stage1", "d1": 2}  # Ouro-1.4B's default with a drafter
+        for model, named in (("ouro-1.4b-thinking", ("--stage", "stage2b", "--d1", "1", "--d2", "2")),
+                             ("nanbeige4.2-3b", ("--stage", "stage1", "--d1", "1"))):
+            with self.subTest(model=model):
+                schedule = dict(stage=named[1], d1=int(named[3]), d2=int(named[5]) if len(named) > 4 else None)
+                out = self.root / f"loopspec-{model}.jsonl"
+                self.run_benchmark("--block-size", "1", "--limit", "1", model=model, drafter=None, out=out)
+                self.assertEqual(self.engines.schedules[-1], schedule)
+                identity = self.lines(out)[0]["run_identity"]
+                self.assertEqual({key: identity[key] for key in schedule}, schedule)
+                self.run_benchmark("--block-size", "1", *named, model=model, drafter=None, out=out)  # it resumes
+                self.assertEqual(len(self.lines(out)), 4)
+        out = self.root / "drafting.jsonl"  # with a drafter, the faster schedule stays the default
+        self.run_benchmark("--limit", "1", model="ouro-1.4b-thinking", out=out)
+        self.assertEqual(self.engines.schedules[-1], {"stage": "stage1", "d1": 2, "d2": None})
+
     def test_the_drafter_type_chooses_a_registry_drafter(self):
-        """Ouro defaults to DFlash. Unsupported and conflicting named choices fail before engine startup."""
-        self.run_benchmark("--drafter-type", "dflash", "--limit", "1", model="ouro-1.4b-thinking", drafter=None)
-        self.assertEqual(self.engines.constructed[-1]["drafter"], MODELS["ouro-1.4b-thinking"]["drafters"]["w64"])
+        """The paper's models default to DFlash-2, and Nanbeige's base model, which has none, to DFlash.
+        Unsupported and conflicting named choices fail before engine startup."""
+        entry = MODELS["ouro-1.4b-thinking"]
+        for extra, drafter in (((), entry["dflash2_drafters"]["w64"]),
+                               (("--drafter-type", "dflash2"), entry["dflash2_drafters"]["w64"]),
+                               (("--drafter-type", "dflash"), entry["drafters"]["w64"])):
+            with self.subTest(extra=extra):
+                out = self.root / f"kind-{len(self.engines.constructed)}.jsonl"
+                self.run_benchmark(*extra, "--limit", "1", model="ouro-1.4b-thinking", drafter=None, out=out)
+                self.assertEqual(self.engines.constructed[-1]["drafter"], drafter)
+        nanbeige = MODELS["nanbeige4.2-3b"]
+        for target, drafter in (("w64", nanbeige["dflash2_drafters"]["w64"]), ("original", nanbeige["drafters"]["original"])):
+            with self.subTest(target=target):
+                self.run_benchmark("--target", target, "--limit", "1", model="nanbeige4.2-3b", drafter=None,
+                                   out=self.root / f"nanbeige-{target}.jsonl")
+                self.assertEqual(self.engines.constructed[-1]["drafter"], drafter)
         built = len(self.engines.constructed)
-        for extra, drafter, message in ((("--drafter-type", "dflash2"), None, "no published dflash2 drafter"),
+        for extra, drafter, message in ((("--target", "original", "--drafter-type", "dflash2"), None,
+                                         "no published dflash2 drafter for its original target"),
                                         (("--drafter-type", "dspark"), "me/export", "read from the drafter's config.json file")):
             with self.subTest(drafter=drafter), self.assertRaises(SystemExit):
-                self.run_benchmark(*extra, model="ouro-1.4b-thinking", drafter=drafter, out=self.root / "kind.jsonl")
+                self.run_benchmark(*extra, model="nanbeige4.2-3b", drafter=drafter, out=self.root / "kind.jsonl")
             self.assertIn(message, self.stderr.getvalue())
         self.assertEqual(len(self.engines.constructed), built)
 

@@ -4,8 +4,8 @@
 
 - **Shared-KV adaptation** (`training.kd`, Appendix C): adapt Ouro and Nanbeige to last-loop KV sharing
   with a local window of W = 64 through self-distillation from the original model.
-- **Depth-conditioned drafters** (`training.drafter`, Appendix D.4): train and export DFlash, DSpark or
-  DFlash-2 drafters on rollouts of the target.
+- **Drafters** (`training.drafter`, Appendix D.4): train and export DFlash, DSpark or DFlash-2 drafters on
+  rollouts of the target, one drafter across all loop depths.
 
 Run commands from the repository root after [installation](../README.md).
 Use model names from [configs/models.json](../configs/models.json); `--model-path` and `--target-path`
@@ -74,24 +74,35 @@ Each rank loads the frozen target alongside the drafter.
 
 ```bash
 torchrun --standalone --nproc-per-node 8 -m training.drafter.train \
-    --config configs/drafter/ouro-1.4b-thinking-w64.json --drafter-type dflash \
+    --config configs/drafter/ouro-1.4b-thinking-w64.json --drafter-type dflash2 \
     --traces runs/traces/ouro-1.4b-w64 --out runs/drafter/ouro-1.4b-w64 --resume
 ```
 
-`--drafter-type` is `dflash`, `dspark` ([DSpark](https://arxiv.org/abs/2607.05147)) or `dflash2`
-([DFlash-2](https://inco.ai/blog/dflash2/)), each trained with its own recipe.
+`--drafter-type` is `dflash2` ([DFlash-2](https://inco.ai/blog/dflash2/), the paper's), `dflash` or `dspark`
+([DSpark](https://arxiv.org/abs/2607.05147)), each trained with its own recipe.
 `ouro-1.4b-thinking-original.json` trains the base-model drafter from the same traces.
+
+- **Block size and epochs:** DFlash-2 16 and 20 (Inkling: block 8), DFlash 16 and 6, DSpark 8 and 10.
+  `--k-max` and `--epochs` override them.
+- **Memory:** the trainer sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` unless the environment sets
+  it. Without it, the shared-KV replay runs out of memory from fragmentation.
 
 ### 4. Export
 
 Export converts the training checkpoint into the drafter that 2DSD loads:
 
 ```bash
-python -m training.drafter.export --checkpoint runs/drafter/ouro-1.4b-w64/dflash/best.pt \
+python -m training.drafter.export --checkpoint runs/drafter/ouro-1.4b-w64/dflash2/best.pt \
     --out runs/export/ouro-1.4b-w64
 ```
 
-Run it with `scripts/benchmark.py --model ouro-1.4b-thinking --drafter runs/export/ouro-1.4b-w64`.
+Run a single prompt with the exported drafter and the same shared-KV target.
+
+```bash
+python scripts/generate.py --model ouro-1.4b-thinking --target w64 \
+    --drafter runs/export/ouro-1.4b-w64 --prompt "What is 2 + 2? Answer briefly." \
+    --max-total-tokens 128
+```
 
 ### Other models
 

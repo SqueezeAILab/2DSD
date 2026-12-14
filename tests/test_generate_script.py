@@ -49,21 +49,27 @@ class Resolution(unittest.TestCase):
         for name, entry in MODELS.items():
             with self.subTest(name=name):
                 self.assertRegex(entry["revision"], r"^[0-9a-f]{40}$")
-                for repo in (entry["w64"], *entry["drafters"].values()):
+                for repo in (entry["w64"], *entry["drafters"].values(), *entry.get("dflash2_drafters", {}).values()):
                     if repo is not None:
                         self.assertRegex(repo, r"^minseo25/2dsd-[\w.-]+$")
 
     def test_a_registry_name_runs_the_shared_kv_target_and_its_drafter(self):
         entry = MODELS["ouro-1.4b-thinking"]
-        expected = {"model": entry["w64"], "revision": None, "drafter": entry["drafters"]["w64"], "kv_policy": None}
+        expected = {"model": entry["w64"], "revision": None, "drafter": entry["dflash2_drafters"]["w64"],
+                    "kv_policy": None}
         self.assertEqual(resolved("--model", "ouro-1.4b-thinking"), expected)
         self.assertEqual(resolved("--model", "ouro-1.4b-thinking", "--target", "w64"), expected)
 
     def test_the_original_target_is_the_base_model_with_its_drafter(self):
+        """Nanbeige's base model has no DFlash-2 drafter: it runs its DFlash drafter."""
         entry = MODELS["nanbeige4.2-3b"]
+        self.assertNotIn("original", entry["dflash2_drafters"])
         self.assertEqual(resolved("--model", "nanbeige4.2-3b", "--target", "original"),
                          {"model": entry["repo_id"], "revision": entry["revision"],
                           "drafter": entry["drafters"]["original"], "kv_policy": None})
+        entry = MODELS["ouro-2.6b-thinking"]
+        self.assertEqual(resolved("--model", "ouro-2.6b-thinking", "--target", "original")["drafter"],
+                         entry["dflash2_drafters"]["original"])
 
     def test_dory_targets_are_its_pinned_checkpoint_with_a_kv_policy(self):
         entry = MODELS["dory1.0-4b"]
@@ -71,7 +77,7 @@ class Resolution(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertEqual(resolved("--model", "dory1.0-4b", "--target", target),
                                  {"model": entry["repo_id"], "revision": entry["revision"],
-                                  "drafter": entry["drafters"]["w64"], "kv_policy": kv_policy})
+                                  "drafter": entry["dflash2_drafters"]["w64"], "kv_policy": kv_policy})
 
     def test_block_size_one_runs_no_drafter(self):
         for argv in (("--model", "ouro-2.6b-thinking"), ("--model", "ouro-2.6b-thinking", "--drafter", "me/d"),
@@ -161,7 +167,7 @@ class Main(unittest.TestCase):
     def test_the_engine_gets_the_resolved_arguments(self):
         built, _, out, err = self.run_main("--model", "dory1.0-4b", "--target", "original", model_type="dory")
         entry = MODELS["dory1.0-4b"]
-        self.assertEqual(built, [{"model": entry["repo_id"], "drafter": entry["drafters"]["original"],
+        self.assertEqual(built, [{"model": entry["repo_id"], "drafter": entry["dflash2_drafters"]["original"],
                                   "max_model_len": 8192, "block_size": None, "revision": entry["revision"],
                                   "kv_policy": "native"}])
         self.assertIn("decode 2.0 tok/s, 2 target calls, 2.00 tokens/call", out)

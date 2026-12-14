@@ -117,6 +117,8 @@ class DFlashProposer(SpecDecodeBaseProposer):
 
         # Store for build_model_inputs_first_pass to use
         self._dflash_num_context = num_context
+        # The given token of each request: a DFlash-2 draft's selector starts from it.
+        self._dflash_anchor_ids = next_token_ids
 
         # We don't need to copy into a buffer here since the context preprocessing
         # does not run in a CUDA graph
@@ -201,6 +203,13 @@ class DFlashProposer(SpecDecodeBaseProposer):
         )
 
         return num_query_total, token_indices_to_sample, new_cad
+
+    @override
+    def _greedy_sample(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if getattr(self.model, "selects_draft_tokens", False):
+            # DFlash-2: the candidate selector decides the drafted slots left to right, from the given token.
+            return self.model.select_draft_tokens(hidden_states, self._dflash_anchor_ids.long())
+        return super()._greedy_sample(hidden_states)
 
     @override
     @torch.inference_mode()

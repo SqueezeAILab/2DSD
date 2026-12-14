@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode-only throughput of 2DSD (and the native AR reference) at batch size one.
+"""Decode-only throughput of 2DSD (and the native AR reference and the DFlash-2 baseline) at batch size one.
 
 Runs every prompt of a prompts file from scripts/build_prompts.py on one GPU and
 appends one JSON line per request to --out. A rerun resumes: finished ids are
@@ -18,6 +18,12 @@ Examples (the paper's 2DSD run and its native AR reference):
   python scripts/benchmark.py --method ar --model ouro-1.4b-thinking --target original \\
       --prompts prompts/ouro-1.4b/core.prompts.jsonl --out runs/ouro-1.4b-core-ar.jsonl
   python scripts/benchmark.py --summarize runs/ouro-1.4b-core-2dsd.jsonl runs/ouro-1.4b-core-ar.jsonl
+
+--method dflash is the DFlash-2 baseline: the --method ar engine drafting a
+block at the last loop with a DFlash-2 drafter (DFlash with --drafter-type
+dflash), num_speculative_tokens = --block-size - 1 (default 16) and greedy
+drafts. The target and drafter resolve as for 2DSD (--target, --drafter-type,
+--drafter). Inkling2 has no such path.
 
 --model is a registry name of configs/models.json (ouro-1.4b-thinking,
 ouro-2.6b-thinking, nanbeige4.2-3b, dory1.0-4b, inkling-2-mini, inkling-2-mini-varloop), a local
@@ -182,12 +188,19 @@ def run_2dsd(args, rows, out, identity):
 
 
 def run_ar(args, rows, out, identity):
+    """Native AR on vLLM's engine, or with --method dflash the DFlash-2 baseline: the same engine drafting blocks
+    of --block-size at the last loop with the DFlash-2 (or DFlash) drafter, greedy drafts."""
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
     os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
     from vllm import LLM, SamplingParams
     from vllm.v1.spec_decode.twodsd import engine_options
 
     max_len = max(r["max_total_tokens"] for r in rows)
+    drafting = {}
+    if args.method == "dflash":
+        drafting["speculative_config"] = {"method": "dflash", "model": args.drafter,
+                                          "num_speculative_tokens": args.block_size - 1, "max_model_len": max_len,
+                                          "draft_sample_method": "greedy"}
     llm = LLM(
         model=args.model,
         tokenizer=args.model,
@@ -204,6 +217,7 @@ def run_ar(args, rows, out, identity):
         disable_log_stats=False,
         model_impl="vllm",
         generation_config="vllm",
+        **drafting,
         **engine_options(args.model, args.revision, args.kv_policy),
     )
     config = llm.llm_engine.model_config.hf_config
@@ -281,7 +295,8 @@ def summarize(paths: list[Path]) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--method", choices=("2dsd", "ar"), default="2dsd")
+    parser.add_argument("--method", choices=("2dsd", "ar", "dflash"), default="2dsd",
+                        help="2dsd, native ar, or dflash: the DFlash-2 baseline (DFlash with --drafter-type dflash)")
     parser.add_argument("--model", help=f"registry name ({', '.join(registry.names())}), "
                         "local checkpoint or Hugging Face id")
     parser.add_argument("--target", choices=("w64", "original"),
@@ -291,9 +306,10 @@ def main(argv=None) -> None:
     parser.add_argument("--drafter", help="drafter export (local path, Hugging Face id, or id@revision); "
                         "overrides a registry name's drafter")
     parser.add_argument("--drafter-type", choices=registry.DRAFTER_TYPES,
-                        help="registry names only: the drafter of the target to run, dflash (the paper's; the default "
-                        "where the model has one), dspark or dflash2; with --drafter the type is read from the drafter's "
-                        "config.json file")
+                        help="registry names only: the drafter of the target to run, dflash, dspark or dflash2 "
+                        "(default: the model's default type in configs/models.json, dflash2 for the paper's models, "
+                        "where the target has one); with --drafter the type is read from the drafter's config.json "
+                        "file. --method dflash: dflash or dflash2")
     parser.add_argument("--drafter-kind", dest="drafter_type", choices=registry.DRAFTER_TYPES,
                         help=argparse.SUPPRESS)  # the earlier name of --drafter-type
     parser.add_argument("--prompts", type=Path, help="SUITE.prompts.jsonl from build_prompts.py")
@@ -310,10 +326,11 @@ def main(argv=None) -> None:
     parser.add_argument("--stage", choices=("stage1", "stage2a", "stage2b"),
                         help="2DSD variant: stage1 drafts at r1 only, stage2a adds deeper promotion at r2, stage2b "
                         "also forks at r2. Without --stage, --d1 and --d2: the paper's main setting of the "
-                        "family, except Ouro-1.4B (stage1 at r1 = 2, its fastest in the paper's Table 11) and "
+                        "family, except Ouro-1.4B with a drafter (stage1 at r1 = 2, its fastest in the paper's Table 11) and "
                         "Inkling2 with --loops (the fastest measured schedule of that number of passes)")
     parser.add_argument("--block-size", type=int,
-                        help="drafted block size k (default 16, Inkling2 8; 1 runs no drafter)")
+                        help="drafted block size k (default 16, Inkling2 8; 1 runs LoopSpec, without a drafter; "
+                        "--method dflash: at least 2)")
     parser.add_argument("--d1", type=int, help="early readout loop r1 (default 1; Inkling2 with --loops: see there)")
     parser.add_argument("--d2", type=int, help="deeper readout loop r2 (default 2 when R = 3 or 4)")
     parser.add_argument("--kv-policy", choices=("w64", "native"),
@@ -327,7 +344,7 @@ def main(argv=None) -> None:
     parser.add_argument("--shard", help="I/N: only prompts I, I + N, ... of the shuffled (and limited) order; "
                         "give every shard its own --out")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.5,
-                        help="vLLM KV pool for --method ar (0.9 for Ouro-2.6B at 32K)")
+                        help="vLLM KV pool for --method ar and dflash (0.9 for Ouro-2.6B at 32K)")
     parser.add_argument("--summarize", nargs="+", type=Path, help="only print the tables of results files")
     args = parser.parse_args(argv)
     if args.summarize:
@@ -336,19 +353,32 @@ def main(argv=None) -> None:
     check_sampling_args(parser, args)
     if not (args.model and args.prompts and args.out):
         parser.error("--model, --prompts and --out are required")
+    if args.method == "dflash":
+        if args.drafter_type == "dspark":
+            parser.error("--method dflash runs DFlash and DFlash-2 drafters only (--drafter-type dflash or dflash2)")
+        if args.block_size is not None and args.block_size < 2:
+            parser.error("--method dflash drafts blocks of at least 2 (--block-size)")
+        given = [flag for flag in ("stage", "d1", "d2", "loops", "proposal_top_p") if getattr(args, flag) is not None]
+        if given:
+            parser.error(f"--{given[0].replace('_', '-')} applies to --method 2dsd")
+        args.block_size = args.block_size or 16
     own = registry.entry(args.model) if args.model in registry.names() else {}
+    if args.method == "dflash" and own.get("family") in NO_AR_ENGINE:
+        parser.error("--method dflash runs on vLLM's engine, which has no Inkling2 model; use --method 2dsd")
     if own.get("family") == "inkling2" and args.loops == own["loops"]:
         args.loops = None  # the checkpoint's own count: the run of no --loops, and recorded as such
     try:
         resolved = registry.serving(args.model, args.target, revision=args.revision, drafter=args.drafter,
                                     kv_policy=args.kv_policy, drafter_type=args.drafter_type,
-                                    with_drafter=args.method == "2dsd" and args.block_size != 1)
+                                    with_drafter=args.method in ("2dsd", "dflash") and args.block_size != 1)
     except ValueError as error:
         parser.error(str(error))
     family = resolved.pop("family")
     vars(args).update(resolved)
     if args.method == "2dsd" and args.drafter is None and args.block_size != 1:
         parser.error("2DSD needs --drafter (or --block-size 1)")
+    if args.method == "dflash" and args.drafter is None:
+        parser.error("--method dflash needs --drafter")
     if family is None:  # outside the registry
         from vllm.v1.spec_decode.twodsd import model_type
 
@@ -362,6 +392,8 @@ def main(argv=None) -> None:
         parser.error("--kv-policy is required for Dory (w64 or native)")
     own_runner = family in NO_AR_ENGINE
     args.family = family
+    if args.method == "dflash" and own_runner:
+        parser.error("--method dflash runs on vLLM's engine, which has no Inkling2 model; use --method 2dsd")
     if own_runner:
         if args.kv_policy not in (None, "native"):
             parser.error("Inkling2 runs with per-loop KV only (--kv-policy native)")
@@ -373,11 +405,18 @@ def main(argv=None) -> None:
     if own_runner and args.method == "2dsd" and args.temperature > 0 and args.proposal_top_p is None:
         args.proposal_top_p = args.top_p  # Inkling2 cuts its proposals like the target by default
     if args.method == "2dsd" and args.stage is None and args.d1 is None and args.d2 is None:
-        from vllm.v1.spec_decode.twodsd import best_schedule
+        from vllm.v1.spec_decode.twodsd import best_schedule, preset
 
-        # The schedule the engine takes by default where it is not its family's preset (Ouro-1.4B, Inkling2
-        # at another number of passes): named here, so that the run identity records it.
-        for name, value in best_schedule(args.model, args.revision, args.loops).items():
+        if args.block_size == 1 and not own_runner:
+            # LoopSpec (no drafter): the family's preset, the paper's LoopSpec schedule, not a drafting schedule
+            # measured faster (Ouro-1.4B's); named, so that the engine takes it and the run identity records it.
+            chosen = preset(registry.FAMILY_MODEL_TYPES[family])
+            schedule = {name: chosen[name] for name in ("stage", "d1", "d2") if name in chosen}
+        else:
+            # The schedule the engine takes by default where it is not its family's preset (Ouro-1.4B, Inkling2
+            # at another number of passes): named here, so that the run identity records it.
+            schedule = best_schedule(args.model, args.revision, args.loops)
+        for name, value in schedule.items():
             setattr(args, name, value)
     args.engine_kwargs = {}
     if own_runner:
