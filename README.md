@@ -83,21 +83,21 @@ benchmarks, and Speedup is Avg relative to AR.
 <tr><td nowrap>AR</td><td align="center">87.4</td><td align="center">87.1</td><td align="center">88.4</td><td align="center">88.6</td><td align="center">85.2</td><td align="center">85.5</td><td align="center">85.5</td><td align="center">86.8</td><td align="center">1.00×</td></tr>
 <tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>490.5</b></td><td align="center"><b>492.6</b></td><td align="center"><b>495.1</b></td><td align="center"><b>426.6</b></td><td align="center"><b>388.1</b></td><td align="center"><b>341.9</b></td><td align="center"><b>371.6</b></td><td align="center"><b>425.3</b></td><td align="center"><b>4.90×</b></td></tr>
 <tr><td colspan="10" align="center"><b>Inkling-2-Mini (variable-loop, R = 3)</b></td></tr>
-<tr><td nowrap>AR</td><td align="center">121.3</td><td align="center">120.2</td><td align="center">120.0</td><td align="center">121.2</td><td align="center">117.1</td><td align="center">116.9</td><td align="center">116.4</td><td align="center">119.0</td><td align="center">1.00×</td></tr>
-<tr><td nowrap>AR&nbsp;+&nbsp;MTP&nbsp;(official&nbsp;engine)<sup>†</sup></td><td align="center">225.1</td><td align="center">243.7</td><td align="center">298.5</td><td align="center">284.5</td><td align="center">257.9</td><td align="center">240.2</td><td align="center">250.4</td><td align="center">256.1</td><td align="center">2.15×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">255.8</td><td align="center">304.5</td><td align="center">331.4</td><td align="center">292.2</td><td align="center">280.1</td><td align="center">226.4</td><td align="center">265.6</td><td align="center">277.6</td><td align="center">2.33×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">306.0</td><td align="center">356.0</td><td align="center">387.7</td><td align="center">339.5</td><td align="center">328.5</td><td align="center">276.2</td><td align="center">308.2</td><td align="center">327.1</td><td align="center">2.75×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>318.5</b></td><td align="center"><b>377.7</b></td><td align="center"><b>407.9</b></td><td align="center"><b>355.1</b></td><td align="center"><b>344.8</b></td><td align="center"><b>286.6</b></td><td align="center"><b>322.5</b></td><td align="center"><b>342.7</b></td><td align="center"><b>2.88×</b></td></tr>
+<tr><td nowrap>AR&nbsp;(official&nbsp;engine)</td><td align="center">93.1</td><td align="center">92.8</td><td align="center">93.0</td><td align="center">93.0</td><td align="center">91.8</td><td align="center">91.8</td><td align="center">91.5</td><td align="center">92.4</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>AR&nbsp;+&nbsp;MTP&nbsp;(official&nbsp;engine)<sup>†</sup></td><td align="center">225.1</td><td align="center">243.7</td><td align="center">298.5</td><td align="center">284.5</td><td align="center">257.9</td><td align="center">240.2</td><td align="center">250.4</td><td align="center">256.1</td><td align="center">2.77×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">255.8</td><td align="center">304.5</td><td align="center">331.4</td><td align="center">292.2</td><td align="center">280.1</td><td align="center">226.4</td><td align="center">265.6</td><td align="center">277.6</td><td align="center">3.00×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">306.0</td><td align="center">356.0</td><td align="center">387.7</td><td align="center">339.5</td><td align="center">328.5</td><td align="center">276.2</td><td align="center">308.2</td><td align="center">327.1</td><td align="center">3.54×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>318.5</b></td><td align="center"><b>377.7</b></td><td align="center"><b>407.9</b></td><td align="center"><b>355.1</b></td><td align="center"><b>344.8</b></td><td align="center"><b>286.6</b></td><td align="center"><b>322.5</b></td><td align="center"><b>342.7</b></td><td align="center"><b>3.71×</b></td></tr>
 <tr><td colspan="10" align="center"><b>Inkling-2-Mini (variable-loop, R = 4)</b></td></tr>
-<tr><td nowrap>AR</td><td align="center">96.2</td><td align="center">95.4</td><td align="center">95.3</td><td align="center">96.3</td><td align="center">93.0</td><td align="center">93.1</td><td align="center">92.7</td><td align="center">94.6</td><td align="center">1.00×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">222.5</td><td align="center">277.7</td><td align="center">284.7</td><td align="center">260.1</td><td align="center">258.5</td><td align="center">209.6</td><td align="center">244.0</td><td align="center">249.7</td><td align="center">2.64×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">280.9</td><td align="center">338.9</td><td align="center">350.9</td><td align="center">315.5</td><td align="center">313.6</td><td align="center">264.5</td><td align="center">296.8</td><td align="center">307.4</td><td align="center">3.25×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>288.6</b></td><td align="center"><b>356.3</b></td><td align="center"><b>364.2</b></td><td align="center"><b>327.5</b></td><td align="center"><b>329.8</b></td><td align="center"><b>273.8</b></td><td align="center"><b>311.0</b></td><td align="center"><b>320.1</b></td><td align="center"><b>3.39×</b></td></tr>
+<tr><td nowrap>AR&nbsp;(official&nbsp;engine)</td><td align="center">73.6</td><td align="center">73.3</td><td align="center">73.4</td><td align="center">73.4</td><td align="center">72.6</td><td align="center">72.6</td><td align="center">72.4</td><td align="center">73.0</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">222.5</td><td align="center">277.7</td><td align="center">284.7</td><td align="center">260.1</td><td align="center">258.5</td><td align="center">209.6</td><td align="center">244.0</td><td align="center">249.7</td><td align="center">3.42×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">280.9</td><td align="center">338.9</td><td align="center">350.9</td><td align="center">315.5</td><td align="center">313.6</td><td align="center">264.5</td><td align="center">296.8</td><td align="center">307.4</td><td align="center">4.21×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>288.6</b></td><td align="center"><b>356.3</b></td><td align="center"><b>364.2</b></td><td align="center"><b>327.5</b></td><td align="center"><b>329.8</b></td><td align="center"><b>273.8</b></td><td align="center"><b>311.0</b></td><td align="center"><b>320.1</b></td><td align="center"><b>4.38×</b></td></tr>
 <tr><td colspan="10" align="center"><b>Inkling-2-Mini (variable-loop, R = 5)</b></td></tr>
-<tr><td nowrap>AR</td><td align="center">79.8</td><td align="center">79.1</td><td align="center">79.0</td><td align="center">79.7</td><td align="center">77.1</td><td align="center">77.0</td><td align="center">77.0</td><td align="center">78.4</td><td align="center">1.00×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">181.2</td><td align="center">221.8</td><td align="center">210.5</td><td align="center">202.1</td><td align="center">215.6</td><td align="center">163.2</td><td align="center">195.4</td><td align="center">197.6</td><td align="center">2.52×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">228.3</td><td align="center">270.5</td><td align="center">255.0</td><td align="center">256.2</td><td align="center">259.6</td><td align="center">206.3</td><td align="center">236.2</td><td align="center">243.7</td><td align="center">3.11×</td></tr>
-<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>234.0</b></td><td align="center"><b>283.0</b></td><td align="center"><b>263.4</b></td><td align="center"><b>267.1</b></td><td align="center"><b>271.9</b></td><td align="center"><b>213.0</b></td><td align="center"><b>246.4</b></td><td align="center"><b>253.1</b></td><td align="center"><b>3.23×</b></td></tr>
+<tr><td nowrap>AR&nbsp;(official&nbsp;engine)</td><td align="center">60.7</td><td align="center">60.5</td><td align="center">60.5</td><td align="center">60.6</td><td align="center">60.0</td><td align="center">59.9</td><td align="center">59.7</td><td align="center">60.3</td><td align="center">1.00×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash)</td><td align="center">181.2</td><td align="center">221.8</td><td align="center">210.5</td><td align="center">202.1</td><td align="center">215.6</td><td align="center">163.2</td><td align="center">195.4</td><td align="center">197.6</td><td align="center">3.28×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DSpark)</td><td align="center">228.3</td><td align="center">270.5</td><td align="center">255.0</td><td align="center">256.2</td><td align="center">259.6</td><td align="center">206.3</td><td align="center">236.2</td><td align="center">243.7</td><td align="center">4.04×</td></tr>
+<tr><td nowrap>2DSD&nbsp;(DFlash-2)</td><td align="center"><b>234.0</b></td><td align="center"><b>283.0</b></td><td align="center"><b>263.4</b></td><td align="center"><b>267.1</b></td><td align="center"><b>271.9</b></td><td align="center"><b>213.0</b></td><td align="center"><b>246.4</b></td><td align="center"><b>253.1</b></td><td align="center"><b>4.20×</b></td></tr>
 </tbody>
 </table>
 
@@ -153,16 +153,12 @@ Use the same commands with any supported `--model`.
 # Build prompts.
 python scripts/build_prompts.py --model inkling-2-mini-varloop --suite core --out prompts/inkling-varloop
 
-# Run AR.
-scripts/inkling-python scripts/benchmark.py --method ar --model inkling-2-mini-varloop \
-    --prompts prompts/inkling-varloop/core.prompts.jsonl --out runs/inkling-varloop-core-ar.jsonl
-
 # Run 2DSD (ours).
 scripts/inkling-python scripts/benchmark.py --method 2dsd --model inkling-2-mini-varloop \
     --prompts prompts/inkling-varloop/core.prompts.jsonl --out runs/inkling-varloop-core-2dsd.jsonl
 
 # Summarize throughput.
-python scripts/benchmark.py --summarize runs/inkling-varloop-core-2dsd.jsonl runs/inkling-varloop-core-ar.jsonl
+python scripts/benchmark.py --summarize runs/inkling-varloop-core-2dsd.jsonl
 ```
 
 `--loops 4` or `--loops 5` runs the checkpoint with more passes.
