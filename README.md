@@ -2,7 +2,7 @@
 
 # 2DSD: Two-Dimensional Speculative Decoding for Looped Language Models
 
-<img src="img/main_teaser.gif" alt="DFlash, LoopSpec and 2DSD on a scripted greedy schedule" width="100%">
+<img src="img/main_teaser.gif" alt="DFlash-2, LoopSpec and 2DSD on a scripted greedy schedule" width="100%">
 
 [Minseo Kim](https://minseokim.org/)<sup>1</sup>\* · [Arnav Chavan](https://arnav0400.github.io/)<sup>1</sup>\* · [Minhyuk Seo](https://dbd05088.github.io/)<sup>1</sup> · [Yuezhou Hu](https://yuezhouhu.github.io/)<sup>1</sup> · [Minjae Lee](https://mjbooo.github.io/)<sup>2</sup><br>
 [Wonjun Kang](https://wonjunn.github.io/)<sup>2</sup> · [Michael W. Mahoney](https://www.stat.berkeley.edu/~mmahoney/)<sup>1,3,4</sup> · [Kurt Keutzer](https://keutzer.github.io/)<sup>1</sup> · [Coleman Hooper](https://colemanhooper.org/)<sup>1</sup>† · [Amir Gholami](https://amirgholami.org/)<sup>1,3</sup>†
@@ -11,7 +11,7 @@
 
 <sup>\*</sup>Equal contribution &nbsp;&nbsp; <sup>†</sup>Equal advising
 
-[Paper](paper/2DSD.pdf) · [Models](https://huggingface.co/collections/minseo25/2dsd-6afb8af3e28a6edb66fa4434)
+[Paper](paper/2DSD_updated_261220.pdf) · [Models](https://huggingface.co/collections/minseo25/2dsd-6afb8af3e28a6edb66fa4434)
 
 </div>
 
@@ -19,7 +19,7 @@
 
 - Dec 14, 2026: DFlash-2 drafters released.
 - Nov 23, 2026: Inkling-2-Mini (variable-loop) and DSpark drafters supported.
-- Nov 19, 2026: Code, shared-KV targets and drafters released.
+- Nov 19, 2026: Paper, code, shared-KV targets and drafters released.
 
 ## Overview
 
