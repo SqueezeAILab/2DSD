@@ -11,7 +11,7 @@
 
 <sup>\*</sup>Equal contribution &nbsp;&nbsp; <sup>†</sup>Equal advising
 
-[Paper](paper/2DSD_updated_261220.pdf) · [Models](https://huggingface.co/collections/minseo25/2dsd-6afb8af3e28a6edb66fa4434)
+[Paper](https://arxiv.org/abs/2612.35772) · [Models](https://huggingface.co/collections/minseo25/2dsd-6afb8af3e28a6edb66fa4434)
 
 </div>
 
