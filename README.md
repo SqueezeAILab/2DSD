@@ -215,12 +215,11 @@ See [`training/README.md`](training/README.md) for both recipes:
 ## Citation
 
 ```bibtex
-@misc{kim2026twodsd,
-  title  = {2DSD: Two-Dimensional Speculative Decoding for Looped Language Models},
-  author = {Kim, Minseo and Chavan, Arnav and Seo, Minhyuk and Hu, Yuezhou and Lee, Minjae and
-            Kang, Wonjun and Mahoney, Michael W. and Keutzer, Kurt and Hooper, Coleman and Gholami, Amir},
-  year   = {2026},
-  url    = {https://github.com/SqueezeAILab/2DSD}
+@article{kim20262dsd,
+  title={2DSD: Two-Dimensional Speculative Decoding for Looped Language Models},
+  author={Kim, Minseo and Chavan, Arnav and Seo, Minhyuk and Hu, Yuezhou and Lee, Minjae and Kang, Wonjun and Mahoney, Michael W and Keutzer, Kurt and Hooper, Coleman and Gholami, Amir},
+  journal={arXiv preprint arXiv:2612.35772},
+  year={2026}
 }
 ```
 
